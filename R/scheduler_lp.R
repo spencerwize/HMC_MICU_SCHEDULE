@@ -335,13 +335,26 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       if (!is.null(max_tier)) tiers <- tiers[seq_len(min(length(tiers), max_tier))]
       nT    <- length(tiers)
 
+      # Warm start: build an incumbent pay period by pay period (each window is
+      # small and solves fast), then seed every tier's full solve with it. The
+      # full model cold-started was measured to stall at its first feasible
+      # point on the two-team sheet.
+      ws <- NULL
+      if (isTRUE(WARM_START)) {
+        tl <- if (is.null(time_limit)) SOLVER_TIME_LIMIT else time_limit
+        ws <- private$warm_start(
+          private$build_args(tiers[[1L]]),
+          list(phase = phase, pinned = pinned, pin_mode = pin_mode),
+          step_limit = max(20, min(120, tl / 15)))
+      }
+
       for (ti in seq_len(nT)) {
         t <- tiers[[ti]]
         args <- private$build_args(t)
         message(sprintf("  [Tier %d/%d] %s  (nights %d–%d per person)", ti, nT, t$label,
                         args$night_min_hard, args$night_max_hard))
         phase_args <- list(phase = phase, pinned = pinned, pin_mode = pin_mode,
-                           time_limit_override = time_limit)
+                           time_limit_override = time_limit, mip_start = ws)
 
         # Stage 1 (fairness) — or the full legacy model when two_stage = FALSE.
         r1 <- do.call(private$build_and_solve,
@@ -639,6 +652,44 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       TRUE
     },
 
+    # ── Rolling-horizon warm start ─────────────────────────────────────────────
+    # Solves PP1, then PP1–2 with PP1 frozen, and so on. Returns a length-nX 0/1
+    # vector (the concatenated schedule) or NULL if any window fails even
+    # without its floors. Used only as a starting point for the full solve.
+    warm_start = function(args, phase_args, step_limit = 60) {
+      dates_vec <- as.Date(self$dates, origin = "1970-01-01")
+      nD <- length(dates_vec); nP <- length(STAFF); nS <- 4L; nX <- nP * nD * nS
+      day_of <- ((seq_len(nX) - 1L) %/% nS) %% nD + 1L
+      ends <- unique(vapply(PAY_PERIODS$end, function(e) {
+        w <- which(dates_vec <= e); if (length(w)) max(w) else NA_integer_
+      }, integer(1L)))
+      ends <- ends[!is.na(ends)]
+      if (!length(ends) || ends[length(ends)] < nD) ends <- c(ends, nD)
+      message(sprintf("  Warm start: %d pay-period window(s), %gs each…",
+                      length(ends), step_limit))
+      x <- NULL; prev <- 0L
+      for (H in ends) {
+        fz <- NULL
+        if (!is.null(x)) { fz <- rep(NA_real_, nX); keep <- day_of <= prev; fz[keep] <- x[keep] }
+        call <- c(args, phase_args,
+                  list(stage = 1L, horizon = H, freeze_x = fz,
+                       time_limit_override = step_limit))
+        r <- tryCatch(do.call(private$build_and_solve, call), error = function(e) NULL)
+        if (is.null(r)) {
+          # Retry the window without per-PP and schedule-wide floors.
+          call$add_c_min <- FALSE; call["night_min_hard"] <- list(NULL)
+          r <- tryCatch(do.call(private$build_and_solve, call), error = function(e) NULL)
+        }
+        if (is.null(r)) {
+          message("  Warm start: window ending day ", H, " failed - cold start instead.")
+          return(NULL)
+        }
+        x <- round(r$sol[seq_len(nX)]); x[is.na(x)] <- 0
+        prev <- H
+      }
+      x
+    },
+
     # ── Map a relaxation tier to the build_and_solve argument list ─────────────
     # Single source of truth for the per-tier args, shared by run() (Stage 1 and
     # Stage 2) and count_solutions() via do.call().
@@ -755,7 +806,16 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       pinned           = NULL,          # Phase 2: data.frame(person, date, slot) to keep
       # "hard" = force pinned assignments (lb = 1). "soft" = reward them in the
       # objective instead, so the solver keeps as many as it feasibly can.
-      pin_mode         = "hard"
+      pin_mode         = "hard",
+      # ── Warm start / rolling horizon ────────────────────────────────────────
+      # horizon  : last day index that may be scheduled (NULL = all). Days after
+      #            it are forced empty, their coverage is not required, and the
+      #            schedule-wide floors/ceilings are prorated to the horizon.
+      # freeze_x : length-nX vector; non-NA entries fix that x to the value.
+      # mip_start: length-nX 0/1 vector handed to HiGHS as a starting incumbent.
+      horizon          = NULL,
+      freeze_x         = NULL,
+      mip_start        = NULL
     ) {
 
       dates_vec <- as.Date(self$dates, origin = "1970-01-01")
@@ -808,8 +868,14 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # (new starters) get prorated schedule-wide floors and ceilings.
       act_frac <- rowMeans(!inactive_mat)
       full_roster <- act_frac >= 1
-      scale_floor <- function(v, pi) floor(v * act_frac[pi])
-      scale_ceil  <- function(v, pi) ceiling(v * act_frac[pi])
+      # Under a rolling horizon the same bounds are prorated to the days seen so
+      # far (active days up to H over the full length), with one shift of slack
+      # on ceilings so an early window is not over-constrained.
+      H        <- if (is.null(horizon)) nD else min(nD, as.integer(horizon))
+      partial_h <- H < nD
+      frac_h   <- rowSums(!inactive_mat[, seq_len(H), drop = FALSE]) / nD
+      scale_floor <- function(v, pi) floor(v * frac_h[pi])
+      scale_ceil  <- function(v, pi) ceiling(v * frac_h[pi]) + (if (partial_h) 1L else 0L)
 
       # ── Prior-schedule precomputation ─────────────────────────────────────────
       sched_day0   <- dates_vec[1L] - 1L          # last date before schedule
@@ -1167,11 +1233,11 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
 
       if (!green_only) {
         # ── C2: APP1 always filled — Σ_{p∈MICU} x[p,d,APP1] = 1 ───────────────
-        for (d in seq_len(nD)) { mp <- micu_of(d)
+        for (d in seq_len(H)) { mp <- micu_of(d)
           add_con(xidx(mp, d, S_APP1), rep(1, length(mp)), "=", 1) }
 
         # ── C2b: APP2 always filled — Σ_{p∈MICU} x[p,d,APP2] = 1 ──────────────
-        for (d in seq_len(nD)) { mp <- micu_of(d)
+        for (d in seq_len(H)) { mp <- micu_of(d)
           add_con(xidx(mp, d, S_APP2), rep(1, length(mp)), "=", 1) }
       } else {
         # ── C2/C2b (SOFT, green-only phase) ───────────────────────────────────
@@ -1311,6 +1377,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             cap_eff <- max(0L, t_info$sched_target - pp_cap_reduction)
             sm <- min(t_info$soft_min, cap_eff, t_info$avail)
             if (sm <= 0L || length(di_pp) == 0L) next
+            if (max(di_pp) > H) next          # PP not fully inside the horizon
             cols <- x_slots(pi, di_pp)
             add_con(cols, rep(1, length(cols)), ">=", sm)
           }
@@ -1546,7 +1613,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             # fell through to a heavily relaxed tier and produced a far worse
             # schedule. The fill phase enforces it instead. The ceiling always
             # applies.
-            if (act_frac[pi] <= 0) next
+            if (frac_h[pi] <= 0) next
             if (!green_only)
               add_con(cols, rep(1L, length(cols)), ">=", scale_floor(MIN_WKND_HARD, pi))
             add_con(cols, rep(1L, length(cols)), "<=", scale_ceil(MAX_WKND_HARD, pi))
@@ -1562,7 +1629,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           # days alone - a 3-night stretch needs 3 consecutive green days, which
           # scattered requests rarely provide. Enforcing it in the green-only
           # phase was measured to make tier 1 infeasible.
-          if (act_frac[pi] <= 0) next
+          if (frac_h[pi] <= 0) next
           if (!is.null(night_min_hard) && !green_only)
             add_con(cols, rep(1L, nD), ">=", scale_floor(night_min_hard, pi))
           if (!is.null(night_max_hard))
@@ -1740,14 +1807,14 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # for every night below the soft floor.
       for (pi in seq_len(nP)) {
         add_con(c(nsshidx(pi), xidx(pi, seq_len(nD), S_NIGHT)),
-                rep(1L, nD + 1L), ">=", round(MIN_NIGHTS_SOFT_TOTAL * act_frac[pi]))
+                rep(1L, nD + 1L), ">=", round(MIN_NIGHTS_SOFT_TOTAL * frac_h[pi]))
       }
 
       # ── C_ws: Weekend soft-minimum — ws_short[p] + Σ_{d=Sat/Sun} work[p,d] ≥ MIN
       for (pi in seq_len(nP)) {
         wknd_cols <- wknd_cols_of(pi)
         add_con(c(wsshidx(pi), wknd_cols),
-                rep(1L, length(wknd_cols) + 1L), ">=", round(MIN_WKND_SOFT_TOTAL * act_frac[pi]))
+                rep(1L, length(wknd_cols) + 1L), ">=", round(MIN_WKND_SOFT_TOTAL * frac_h[pi]))
       }
 
       # ── C_ymax: Yellow-day fairness — Σ_{d in yellow(p)} work[p,d] ≤ I_MAX_YELLOW
@@ -1819,6 +1886,18 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           add_con(as.integer(on_idx), rep(1, length(on_idx)), "<=", length(on_idx) - 1L)
       }
 
+      # ── Rolling horizon: empty every day after H (drops pins/holidays there) ──
+      if (partial_h) {
+        late <- xidx(rep(seq_len(nP), each = (nD - H) * nS),
+                     rep(rep((H + 1L):nD, each = nS), times = nP),
+                     rep.int(seq_len(nS), nP * (nD - H)))
+        lb[late] <- 0; ub[late] <- 0
+      }
+      if (!is.null(freeze_x)) {
+        fz <- which(!is.na(freeze_x[seq_len(nX)]))
+        lb[fz] <- freeze_x[fz]; ub[fz] <- freeze_x[fz]
+      }
+
       # ── Assemble and solve ────────────────────────────────────────────────────
       nCont <- nV - nX
       stage_lbl <- switch(as.character(stage),
@@ -1832,16 +1911,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       A <- Matrix::sparseMatrix(i = unlist(ri_l), j = unlist(ci_l),
                                 x = unlist(vi_l), dims = c(n_con, nV))
 
-      result <- highs::highs_solve(
-        L       = obj,
-        lower   = lb,
-        upper   = ub,
-        A       = A,
-        lhs     = con_lhs,
-        rhs     = con_rhs,
-        types   = types,
-        maximum = TRUE,
-        control = highs::highs_control(
+      ctrl <- highs::highs_control(
                     # Every solve is capped: SOLVER_TIME_LIMIT by default, or the
                     # caller's override (count_solutions passes a short one).
                     time_limit           = if (!is.null(time_limit_override))
@@ -1864,7 +1934,29 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
                     # This model is highly symmetric (interchangeable person-days);
                     # symmetry detection prunes large swaths of the search tree.
                     mip_detect_symmetry  = "on")
-      )
+
+      if (is.null(mip_start)) {
+        result <- highs::highs_solve(L = obj, lower = lb, upper = ub, A = A,
+                                     lhs = con_lhs, rhs = con_rhs, types = types,
+                                     maximum = TRUE, control = ctrl)
+      } else {
+        # Warm start: same model through the solver object, seeded with a full
+        # x assignment. HiGHS completes the continuous columns itself and starts
+        # branch-and-bound from that incumbent (ignored if it is infeasible).
+        model <- highs::highs_model(L = obj, lower = lb, upper = ub, A = A,
+                                    lhs = con_lhs, rhs = con_rhs, types = types,
+                                    maximum = TRUE)
+        sw <- highs::highs_solver(model, control = ctrl)
+        ms <- pmin(pmax(as.double(mip_start[seq_len(nX)]), lb[seq_len(nX)]), ub[seq_len(nX)])
+        highs:::solver_set_solution_vec(sw$solver, seq_len(nX) - 1L, ms)
+        sw$solve()
+        inf <- sw$info()
+        sl  <- sw$solution()
+        result <- list(primal_solution = sl$col_value,
+                       status_message  = sw$status_message(),
+                       objective_value = inf$objective_function_value,
+                       info            = inf)
+      }
 
       sol <- result$primal_solution
       if (is.null(sol)) {
