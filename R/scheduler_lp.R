@@ -271,10 +271,15 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       if (is.null(pinned)) pinned <- self$pinned_df()
       before <- pinned
 
+      # Hard pins are tried ONLY at the band tiers. Reaching a nuclear tier just
+      # to hold provisional green-only assignments would trade away weekend
+      # bounds, C11b and fairness for them - measured on the 2027 two-team
+      # sheet, where hard pins only solved at the last tier and pushed seven
+      # people past the weekend ceiling. Soft pins at a band tier are better.
       ok <- tryCatch({
         self$run(two_stage = two_stage, greedy_stage2 = greedy_stage2,
                  phase = 2L, pinned = pinned, pin_mode = "hard",
-                 time_limit = time_limit)
+                 time_limit = time_limit, max_tier = N_BAND_TIERS)
         TRUE
       }, error = function(e) FALSE)
 
@@ -309,9 +314,11 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
 
     # `time_limit` - seconds per solve; NULL uses SOLVER_TIME_LIMIT. Passed
     # through rather than set globally so concurrent runs cannot interfere.
+    # `max_tier` - stop after this many relaxation tiers (NULL = all) and
+    # signal failure with a plain error instead of the diagnostics report.
     run = function(two_stage = TRUE, greedy_stage2 = TRUE,
                    phase = 2L, pinned = NULL, pin_mode = "hard",
-                   time_limit = NULL) {
+                   time_limit = NULL, max_tier = NULL) {
       if (!requireNamespace("highs", quietly = TRUE))
         stop("highs package is not installed. Run: install.packages('highs')")
 
@@ -325,6 +332,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       private$reset_state()
 
       tiers <- private$RELAX_TIERS
+      if (!is.null(max_tier)) tiers <- tiers[seq_len(min(length(tiers), max_tier))]
       nT    <- length(tiers)
 
       for (ti in seq_len(nT)) {
@@ -382,6 +390,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         return(invisible(self))
       }
 
+      if (!is.null(max_tier))
+        stop(sprintf("no solution within the first %d tier(s)", nT), call. = FALSE)
       private$report_and_stop()
     },
 

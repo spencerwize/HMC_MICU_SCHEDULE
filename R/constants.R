@@ -197,6 +197,9 @@ FC3_DAY2_FILL_WEIGHT   <- 1.5   # optional second FC3 day, priced like Roaming
 # Soft: each extra stretch start inside any NIGHT_GAP_WINDOW-day window costs
 # NIGHT_GAP_PEN, so stretches are spread out as far as the schedule allows.
 C11B_MAX_STARTS  <- 2L
+# The first N_BAND_TIERS relaxation tiers only loosen the night band; later
+# tiers ("nuclear") drop real rules. Hard fill-phase pins stop at the band.
+N_BAND_TIERS     <- 3L
 NIGHT_GAP_WINDOW <- 14L
 NIGHT_GAP_PEN    <- 3.0
 # Greedy Stage-2 equivalent, on the run_pts scale (solo -10, 3-run +8).
