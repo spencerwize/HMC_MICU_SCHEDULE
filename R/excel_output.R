@@ -137,11 +137,12 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
     role_of(person, d, sched_obj$schedule, time_off, sched_obj$granted_pto)
 
   role_bg <- function(role, is_holiday = FALSE) {
-    if (is_holiday && role %in% c("Day","Night"))
+    if (is_holiday && role %in% WORK_ROLES)
       return(C_YELLOW)
     switch(role,
       Day = C_GREEN,
       Night = C_NIGHT,
+      FC3 = C_FC3, "FC3 Night" = C_FC3,
       CME  = C_ORANGE, OFF = C_PINK, PTO = C_PTO,
       # "Yellow" = the person asked to avoid this day. Pale amber fill so it
       # reads as a soft flag, clearly distinct from OFF (pink) and from a
@@ -154,6 +155,7 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
     switch(role,
       Day = F_BLUE,
       Night = F_NAVY,
+      FC3 = F_FC3, "FC3 Night" = F_FC3,
       CME = F_WHITE, OFF = F_RED, PTO = F_RED,
       Yellow = "#8A6D00",                    # dark amber on the peach fill
       "#000000")
@@ -164,12 +166,14 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
   dbn_set <- list()
   for (i in seq_along(all_d[-length(all_d)])) {
     d       <- as.Date(all_d[i], origin = "1970-01-01")
-    night_p <- sched_obj$schedule[[as.character(d + 1L)]]$Night
-    if (is.na(night_p)) next
-    for (s in DAY_SLOTS) {
-      v <- sched_obj$schedule[[as.character(d)]][[s]]
-      if (!is.na(v) && v == night_p)
-        dbn_set[[length(dbn_set) + 1L]] <- list(date = d, person = night_p)
+    for (ns in NIGHT_SLOTS) {
+      night_p <- sched_obj$schedule[[as.character(d + 1L)]][[ns]]
+      if (is.null(night_p) || is.na(night_p)) next
+      for (s in DAY_SLOTS) {
+        v <- sched_obj$schedule[[as.character(d)]][[s]]
+        if (!is.null(v) && !is.na(v) && v == night_p)
+          dbn_set[[length(dbn_set) + 1L]] <- list(date = d, person = night_p)
+      }
     }
   }
   N_STAFF <- length(STAFF)
@@ -773,7 +777,7 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
                     as.integer(targets[[STAFF[ci]]][[ppn_k]]$pto_auto))
           }, character(1L)), collapse = "+")
         } else if (key == "n_night") {
-          sprintf('COUNTIF(Schedule!$%1$s:$%1$s,"Night")', pc)
+          sprintf('COUNTIF(Schedule!$%1$s:$%1$s,"Night")+COUNTIF(Schedule!$%1$s:$%1$s,"FC3 Night")', pc)
         } else if (key == "n_wknd") {
           # Weekend = Friday NIGHT plus every shift on Sat/Sun. Two terms: the
           # Sat/Sun block (Day or Night), and Friday nights only.
@@ -784,7 +788,8 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
             '+(Schedule!$%2$s$2:$%2$s$%1$d="FC3")',
             '+(Schedule!$%2$s$2:$%2$s$%1$d="FC3 Night")))',
             '+SUMPRODUCT((Schedule!$B$2:$B$%1$d="Fri")',
-            '*(Schedule!$%2$s$2:$%2$s$%1$d="Night"))'),
+            '*((Schedule!$%2$s$2:$%2$s$%1$d="Night")',
+            '+(Schedule!$%2$s$2:$%2$s$%1$d="FC3 Night")))'),
             MAX_SCHED_ROW, pc)
         } else {
           # n_bump: compare per-PP targets (rows 1:N_PP) vs live COUNTIFS actuals (rows N_PP+1:2*N_PP)
@@ -940,12 +945,27 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
     is.na(sched_obj$schedule[[as.character(d)]]$APP1)))
   n_unstaffed <- sum(sapply(all_d, function(d)
     is.na(sched_obj$schedule[[as.character(d)]]$Night)))
+  fc3_days <- all_d[vapply(all_d, function(d) {
+    if (is.null(TEAMS)) return(FALSE)
+    pp <- get_pp(as.Date(d, origin = "1970-01-01"))
+    !is.na(pp) && length(TEAMS[[pp]]$FC3) > 0L
+  }, logical(1L))]
+  n_fc3_day   <- sum(vapply(fc3_days, function(d) {
+    v <- sched_obj$schedule[[as.character(as.Date(d, origin = "1970-01-01"))]]$FC3_Day1
+    is.null(v) || is.na(v) }, logical(1L)))
+  n_fc3_night <- sum(vapply(fc3_days, function(d) {
+    v <- sched_obj$schedule[[as.character(as.Date(d, origin = "1970-01-01"))]]$FC3_Night
+    is.null(v) || is.na(v) }, logical(1L)))
 
   rules <- list(
     list("Zero-APP Days",
          if (zero_app == 0) "\u2713 None" else paste(zero_app, "days missing APP1")),
     list("Unstaffed Nights",
          if (n_unstaffed == 0) "\u2713 None" else paste(n_unstaffed, "nights unstaffed")),
+    list("FC3 Unfilled",
+         if (!length(fc3_days)) "No FC3 team this schedule"
+         else if (n_fc3_day + n_fc3_night == 0) "\u2713 None"
+         else sprintf("%d day slot(s), %d night slot(s) open", n_fc3_day, n_fc3_night)),
     list("Day\u2192Night Buffer Violations",
          sprintf("%d occurrence%s \u2014 flagged with dashed orange border in Schedule",
                  n_dbn, if (n_dbn == 1L) "" else "s")),
@@ -1029,12 +1049,12 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
   # Row 1 is a group banner (MICU over D:G, FC3 over H:J); row 2 holds the real
   # column headers. Day and night are merged into one row per calendar day.
   #
-  # FC3 is a separate service, staffed BY HAND - the solver never writes those
-  # columns. A shift there counts exactly like any other shift for the person:
-  # it shows in their column, their pay-period total and their weekend count.
-  # What it does NOT do is create a hole: the understaffed markers, the Empty
-  # shifts column and Requested Changes all stay on the MICU block (D:G), since
-  # an empty FC3 slot is the normal case, not a gap.
+  # FC3 is the second team. The solver fills H:J (FC3 Day 1, FC3 Day 2, FC3
+  # Night) from that pay period's FC3 roster; they remain editable by hand. A
+  # shift there counts exactly like any other shift for the person: it shows in
+  # their column, their pay-period total and their weekend count. The
+  # understaffed markers, Empty shifts column and Requested Changes stay on the
+  # MICU block (D:G); open FC3 slots are reported in Summary > Staffing & Rules.
   N_COLS <- N_HDR + N_STAFF + 1L
 
   # Row 1: group banner
@@ -1059,7 +1079,7 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
            # Slot identity is decided by hand, so all three MICU day columns
            # read "DAY"; only day-vs-night is a real distinction here.
            "DAY","DAY","DAY","NIGHT",
-           "FC3_D","FC3_D","FC3_N",
+           "FC3 DAY 1","FC3 DAY 2","FC3 NIGHT",
            STAFF, "_key_")
   writeData(wb, "Schedule", x = as.data.frame(t(hdr)),
     startRow = SCHED_HDR_ROW, startCol = 1, colNames = FALSE)
@@ -1112,6 +1132,11 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
         lbl <- sprintf("T:%d", ppi$sched_target)
         if (ppi$credited > 0) lbl <- paste0(lbl, sprintf("/C:%d", ppi$credited))
         if (n_vac_p > 0)      lbl <- paste0(lbl, sprintf(" %dv", n_vac_p))
+        # Team tag on two-team schedules, so each PP band shows who is FC3.
+        if (!is.null(TEAMS)) {
+          tm  <- if (is.null(ppi$team)) team_in_pp(person, pp) else ppi$team
+          lbl <- if (is.na(tm)) "\u2014" else if (tm == "FC3") paste("FC3", lbl) else lbl
+        }
         writeData(wb, "Schedule", x = lbl,
           startRow = schr, startCol = N_HDR + ci, colNames = FALSE)
         addStyle(wb, "Schedule",
@@ -1137,6 +1162,8 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
     app2  <- ifelse(is.na(day$APP2),    "", day$APP2)
     roam  <- ifelse(is.na(day$Roaming), "", day$Roaming)
     night <- ifelse(is.na(day$Night),   "", day$Night)
+    fc3v  <- vapply(FC3_SLOTS, function(sl) {
+      v <- day[[sl]]; if (is.null(v) || is.na(v)) "" else v }, character(1L))
 
     bg_day <- if (is_h) C_YELLOW else if (is_w) C_LAVENDER else "#FFFFFF"
 
@@ -1152,6 +1179,8 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
     writeData(wb, "Schedule", x = data.frame(a = app1, b = app2, c = roam, d = night,
                                              stringsAsFactors = FALSE),
               startRow = dr, startCol = 4L, colNames = FALSE)
+    writeData(wb, "Schedule", x = as.data.frame(t(fc3v), stringsAsFactors = FALSE),
+              startRow = dr, startCol = FC3_COL_FIRST, colNames = FALSE)
     # _key_: a real Date (not text) so other sheets can MATCH on a typed date
     # without locale-dependent TEXT() formatting. Used by "Requested Changes".
     writeData(wb, "Schedule",
@@ -1187,8 +1216,8 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
          border = "All", border_color = "#DDDDDD", size = 9),
       rows = dr, cols = MICU_COL_LAST)
 
-    # FC3 slot cols (H:J) — filled by hand, so they start empty. Ground tint
-    # only; the fill when a name is typed comes from conditional formatting.
+    # FC3 slot cols (H:J) — ground tint only; the fill for a name (solver- or
+    # hand-entered) comes from conditional formatting.
     for (cc in FC3_COL_FIRST:FC3_COL_LAST)
       addStyle(wb, "Schedule",
         mk(fg = bg_day, font_color = F_FC3, size = 9,

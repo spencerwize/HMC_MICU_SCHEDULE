@@ -194,6 +194,8 @@ ui <- page_navbar(
         tags$div(class = "mt-2",
           legend_chip("#92D050", "Day (APP1/APP2/APP3)"),
           legend_chip("#BDD7EE", "Night"),
+          legend_chip("#E4DFEC", "FC3 day"),
+          legend_chip("#B4A7D6", "FC3 night"),
           legend_chip("#FFFF99", "Holiday"),
           legend_chip("#FF6D01", "CME / Conference"),
           legend_chip("#FFC7CE", "OFF (marked Red)"),

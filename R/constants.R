@@ -199,6 +199,8 @@ FC3_DAY2_FILL_WEIGHT   <- 1.5   # optional second FC3 day, priced like Roaming
 C11B_MAX_STARTS  <- 2L
 NIGHT_GAP_WINDOW <- 14L
 NIGHT_GAP_PEN    <- 3.0
+# Greedy Stage-2 equivalent, on the run_pts scale (solo -10, 3-run +8).
+GAP_SWAP_PTS     <- 4
 
 # ── Green-first scheduling weights ────────────────────────────────────────────
 # GREEN-ONLY PHASE. APP1/APP2 relax from hard equalities to soft coverage, so an

@@ -86,7 +86,10 @@ parse_time_off <- function(path, sheet = NULL) {
   detected <- detected[!tolower(detected) %in%
                          c("day", "days", "weekday", "day of week", "dow", "notes")]
   # A name repeated in the header (the 2027 tab lists "Jamie" twice) is one
-  # person: keep the first column, which is the one matched below.
+  # person: keep the first column, which is the one matched below. Readers
+  # name-repair duplicates to "Jamie...11", "Jamie...16" - strip that suffix.
+  detected <- sub("[.]{3}[0-9]+$", "", detected)
+  detected <- detected[nzchar(detected)]
   dup <- unique(detected[duplicated(detected)])
   if (length(dup))
     message("NOTE: duplicate staff column(s) ", paste(dup, collapse = ", "),
@@ -127,7 +130,7 @@ parse_time_off <- function(path, sheet = NULL) {
   raw   <- raw[in_window, , drop = FALSE]
 
   # ── Match staff columns by name ───────────────────────────────────────────
-  hdr_lc <- tolower(trimws(hdr))
+  hdr_lc <- tolower(sub("[.]{3}[0-9]+$", "", trimws(hdr)))
   unrecognised <- character(0)   # non-blank cells matching no known keyword
   blank_count  <- setNames(integer(length(STAFF)), STAFF)  # empty cells per person
   for (person in STAFF) {

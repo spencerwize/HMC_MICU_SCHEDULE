@@ -124,7 +124,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # (a) uncovered slots. Roaming is optional by design, so it is not a hole.
       for (ds in names(self$schedule)) {
         day <- self$schedule[[ds]]
-        for (sl in c("APP1", "APP2", "Night")) {
+        need <- c("APP1", "APP2", "Night",
+                  if (private$fc3_staffed(as.Date(ds))) c("FC3_Day1", "FC3_Night"))
+        for (sl in need) {
           v <- day[[sl]]
           if (length(v) != 1L || is.na(v))
             rows[[length(rows) + 1L]] <- data.frame(
@@ -158,18 +160,22 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         n_wknd  <- sum(is_weekend_shift(sh$date, sh$slot)) +
                    sum(is_weekend_shift(nts, "Night"))
         n_night <- length(self$person_nights[[person]])
-        if (n_wknd < MIN_WKND_HARD)
+        fr      <- active_fraction(person)
+        if (fr <= 0) next
+        wk_min  <- floor(MIN_WKND_HARD * fr)
+        nt_min  <- floor(MIN_NIGHTS_HARD * fr)
+        if (n_wknd < wk_min)
           rows[[length(rows) + 1L]] <- data.frame(
             kind = "weekend_floor", date = as.Date(NA), slot = NA_character_,
             person = person, pp = NA_character_, have = as.integer(n_wknd),
-            need = as.integer(MIN_WKND_HARD),
-            short = as.integer(MIN_WKND_HARD - n_wknd), stringsAsFactors = FALSE)
-        if (n_night < MIN_NIGHTS_HARD)
+            need = as.integer(wk_min),
+            short = as.integer(wk_min - n_wknd), stringsAsFactors = FALSE)
+        if (n_night < nt_min)
           rows[[length(rows) + 1L]] <- data.frame(
             kind = "night_floor", date = as.Date(NA), slot = NA_character_,
             person = person, pp = NA_character_, have = as.integer(n_night),
-            need = as.integer(MIN_NIGHTS_HARD),
-            short = as.integer(MIN_NIGHTS_HARD - n_night), stringsAsFactors = FALSE)
+            need = as.integer(nt_min),
+            short = as.integer(nt_min - n_night), stringsAsFactors = FALSE)
       }
 
       if (!length(rows))
@@ -212,6 +218,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       out <- lapply(STAFF, function(person) {
         if (person %in% taken)                return(NULL)   # already works that day
         if (private$is_blocked(person, d))    return(NULL)   # requested off
+        if (!identical(team_of(person, d), SLOT_TEAM[[slot]])) return(NULL)  # wrong team / inactive
         vec <- private$assignment_vec(person)
         vec[ds] <- slot
         if (!private$person_feasible(person, vec, focus = d)) return(NULL)
@@ -322,8 +329,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
 
       for (ti in seq_len(nT)) {
         t <- tiers[[ti]]
-        message(sprintf("  [Tier %d/%d] %s", ti, nT, t$label))
         args <- private$build_args(t)
+        message(sprintf("  [Tier %d/%d] %s  (nights %d–%d per person)", ti, nT, t$label,
+                        args$night_min_hard, args$night_max_hard))
         phase_args <- list(phase = phase, pinned = pinned, pin_mode = pin_mode,
                            time_limit_override = time_limit)
 
@@ -414,6 +422,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           APP2     = ifelse(is.na(day$APP2),    "", day$APP2),
           Roaming  = ifelse(is.na(day$Roaming), "", day$Roaming),
           Night    = ifelse(is.na(day$Night),   "", day$Night),
+          FC3_Day1  = ifelse(is.na(day$FC3_Day1),  "", day$FC3_Day1),
+          FC3_Day2  = ifelse(is.na(day$FC3_Day2),  "", day$FC3_Day2),
+          FC3_Night = ifelse(is.na(day$FC3_Night), "", day$FC3_Night),
           stringsAsFactors = FALSE
         )
       }))
@@ -456,8 +467,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
     # phase starts from an empty grid and rebuilds from its own solution rather
     # than accumulating onto the green-only phase's counts.
     reset_state = function() {
-      empty_slot <- list(APP1    = NA_character_, APP2    = NA_character_,
-                         Roaming = NA_character_, Night   = NA_character_)
+      empty_slot <- setNames(as.list(rep(NA_character_, length(SLOTS))), SLOTS)
       self$schedule <- setNames(
         lapply(self$dates, function(d) empty_slot),
         as.character(self$dates))
@@ -513,6 +523,27 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       if (length(i)) i[1] else NA_integer_
     },
 
+    # ── Team matrix: team of each (person, day) ──────────────────────────────
+    # nP x nD character matrix of "MICU" / "FC3" / NA (inactive that PP).
+    team_matrix = function(dates_vec) {
+      nP <- length(STAFF); nD <- length(dates_vec)
+      tm <- matrix("MICU", nP, nD)
+      if (is.null(TEAMS)) return(tm)
+      pps <- get_pp_vec(dates_vec)
+      for (pp in unique(pps[!is.na(pps)])) {
+        cols <- which(pps == pp)
+        for (pi in seq_len(nP)) tm[pi, cols] <- team_in_pp(STAFF[pi], pp)
+      }
+      tm
+    },
+
+    # TRUE when anyone is on the FC3 roster on date d (FC3 slots exist that day).
+    fc3_staffed = function(d) {
+      if (is.null(TEAMS)) return(FALSE)
+      pp <- get_pp(d)
+      !is.na(pp) && !is.null(TEAMS[[pp]]) && length(TEAMS[[pp]]$FC3) > 0L
+    },
+
     # ── Full per-person hard-feasibility check ────────────────────────────────
     # `vec` is a named character vector  date-string -> slot, i.e. one person's
     # complete set of assignments. Re-checks by hand every per-person hard rule
@@ -530,8 +561,14 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       if (length(vec) == 0L) return(TRUE)
       dts  <- as.Date(names(vec)); slts <- unname(vec)
       if (any(vapply(dts, function(d) private$is_blocked(person, d), logical(1L)))) return(FALSE)
+      # Strict teams: every slot must belong to the team the person is on that
+      # day (NA team = inactive that PP, so nothing is allowed).
+      if (!is.null(TEAMS)) {
+        tm <- vapply(seq_along(dts), function(i) team_of(person, dts[i]), character(1L))
+        if (any(is.na(tm) | tm != SLOT_TEAM[slts])) return(FALSE)
+      }
       ints   <- sort(as.integer(dts))
-      nights <- sort(as.integer(dts[slts == "Night"]))
+      nights <- sort(as.integer(dts[slts %in% NIGHT_SLOTS]))
       days_  <- sort(as.integer(dts[slts %in% DAY_SLOTS]))
       # C5b: no night the day before an off / vacation / CME day. A night runs
       # into the next morning, so it collides with whatever that day is for.
@@ -575,13 +612,19 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         wdd <- sort(as.integer(dts[weekdays(dts) == wd]))
         for (s in wdd) if ((s + 7L) %in% wdd && (s + 14L) %in% wdd) return(FALSE)
       }
-      # C11b: no night-stretch-start in consecutive pay periods
+      # C11b: at most C11B_MAX_STARTS night-stretch starts in any two
+      # consecutive pay periods
       if (length(nights)) {
         starts <- nights[!((nights - 1L) %in% nights)]
-        pps <- sort(unique(vapply(starts, function(x) private$pp_index(as.Date(x, origin = "1970-01-01")),
-                                  integer(1L))))
-        pps <- pps[!is.na(pps)]
-        if (length(pps) >= 2L && any(diff(pps) == 1L)) return(FALSE)
+        ppi <- vapply(starts, function(x) private$pp_index(as.Date(x, origin = "1970-01-01")),
+                      integer(1L))
+        ppi <- ppi[!is.na(ppi)]
+        if (length(ppi)) {
+          cnt <- tabulate(ppi, nbins = nrow(PAY_PERIODS))
+          if (length(cnt) >= 2L &&
+              any(cnt[-1L] + cnt[-length(cnt)] > C11B_MAX_STARTS)) return(FALSE)
+          if (length(cnt) == 1L && cnt[1L] > C11B_MAX_STARTS) return(FALSE)
+        }
       }
       TRUE
     },
@@ -596,7 +639,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         add_c11b         = t$c11b,
         add_c11c         = t$c11c,
         night_min_hard   = t$night_min_hard,
-        night_max_hard   = t$night_max_hard,
+        # Two-team schedules lift every tier's ceiling by the same amount the
+        # strict ceiling rose (12 -> 14), so the cascade keeps its shape.
+        night_max_hard   = t$night_max_hard + (night_ceiling() - MAX_NIGHTS_HARD),
         add_c14          = t$c14,
         add_c_min        = t$c_min
       )
@@ -737,6 +782,25 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # Days this phase may NOT use at all.
       unavail_mat <- if (green_only) (blocked_mat | yellow_mat) else blocked_mat
 
+      # ── Teams ────────────────────────────────────────────────────────────────
+      # Slot POSITIONS 1..4 mean different slots per team:
+      #   MICU: APP1, APP2, Roaming, Night     FC3: Day1, Day2, (none), Night
+      # Position 4 is a night on both teams, so every per-person night/day rule
+      # below applies unchanged. Only coverage is per team. People not on a
+      # PP's roster are inactive and get no shifts (folded into unavail_mat).
+      team_mat     <- private$team_matrix(dates_vec)
+      inactive_mat <- is.na(team_mat)
+      fc3_mat      <- !inactive_mat & team_mat == "FC3"
+      micu_mat     <- !inactive_mat & team_mat == "MICU"
+      unavail_mat  <- unavail_mat | inactive_mat
+      any_fc3      <- any(fc3_mat)
+      # Share of the schedule each person is on a roster; part-roster people
+      # (new starters) get prorated schedule-wide floors and ceilings.
+      act_frac <- rowMeans(!inactive_mat)
+      full_roster <- act_frac >= 1
+      scale_floor <- function(v, pi) floor(v * act_frac[pi])
+      scale_ceil  <- function(v, pi) ceiling(v * act_frac[pi])
+
       # ── Prior-schedule precomputation ─────────────────────────────────────────
       sched_day0   <- dates_vec[1L] - 1L          # last date before schedule
       ps_has_prior <- !is.null(self$prior_schedule)
@@ -871,8 +935,27 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       uf2idx <- function(d) uf2off + d
       wspoff <- uf2off + nUF2
 
+      # FC3 unfilled indicators (allocated only when FC3 exists): uff[d] for the
+      # FC3 day slot, unf[d] for the FC3 night. Same soft form as uns[d].
+      nUFF   <- if (any_fc3) nD else 0L
+      nUNF   <- if (any_fc3) nD else 0L
+      uffoff <- wspoff + nWSP
+      uffidx <- function(d) uffoff + d
+      unfoff <- uffoff + nUFF
+      unfidx <- function(d) unfoff + d
+
+      # Night-gap excess: gap[p,k] >= Σ_{d in window k} ss[p,d] - 1 for every
+      # NIGHT_GAP_WINDOW-day window. Penalised, so stretch starts spread out.
+      # Live in stage 1 (the production path).
+      GW     <- NIGHT_GAP_WINDOW
+      nGWin  <- if (nD >= GW) nD - GW + 1L else 0L
+      nGAP   <- nP * nGWin
+      gapoff <- unfoff + nUNF
+      gapidx <- function(p, k) gapoff + (p - 1L) * nGWin + k
+
       nV <- nX + nF + nW + nNS3 + nNS4 + nWS3 + nWS4 + nISO +
-            nNSSHORT + nWSSHORT + nSS + nUNS + nUF1 + nUF2 + nWSP
+            nNSSHORT + nWSSHORT + nSS + nUNS + nUF1 + nUF2 + nWSP +
+            nUFF + nUNF + nGAP
 
       # Variable bounds and types (x is the only integer block)
       lb    <- numeric(nV)
@@ -882,7 +965,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
                  rep(as.double(MIN_NIGHTS_SOFT_TOTAL), nNSSHORT),
                  rep(as.double(MIN_WKND_SOFT_TOTAL),   nWSSHORT),
                  rep(1, nSS), rep(1, nUNS), rep(1, nUF1), rep(1, nUF2),
-                 rep(1, nWSP))
+                 rep(1, nWSP), rep(1, nUFF), rep(1, nUNF),
+                 rep(as.double(GW), nGAP))
       types <- c(rep("I", nX), rep("C", nV - nX))
       stopifnot(length(ub) == nV, length(lb) == nV, length(types) == nV)
 
@@ -891,8 +975,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       obj <- numeric(nV)
       all_pd <- rep(seq_len(nP), each = nD)          # person of each (p,d) pair
       all_dd <- rep(seq_len(nD), times = nP)         # day    of each (p,d) pair
-      obj[xidx(all_pd, all_dd, S_APP1)]  <- 4
-      obj[xidx(all_pd, all_dd, S_APP2)]  <- 0.1
+      fc3_flag <- as.vector(t(fc3_mat))   # person-major/day-minor, like all_pd
+      obj[xidx(all_pd, all_dd, S_APP1)]  <- ifelse(fc3_flag, 0.1, 4)
+      obj[xidx(all_pd, all_dd, S_APP2)]  <- ifelse(fc3_flag, FC3_DAY2_FILL_WEIGHT, 0.1)
       # Roaming (APP3) is optional; this weight makes the ILP fill feasible
       # Roaming slots itself (up to PP/density caps) instead of a post-solve
       # greedy. Kept below the fairness-spread coefficients so it shapes
@@ -966,6 +1051,18 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       }
       # Heavy penalty per unstaffed night (uns[d] = 1 when the Night slot is empty).
       for (d in seq_len(nD)) obj[unsidx(d)] <- -UNSTAFFED_NIGHT_PEN
+      # FC3: only days with an FC3 roster carry a penalty; others get ub = 0.
+      if (any_fc3) {
+        for (d in seq_len(nD)) {
+          if (any(fc3_mat[, d])) {
+            obj[uffidx(d)] <- -UNFILLED_FC3_DAY_PEN
+            obj[unfidx(d)] <- -UNFILLED_FC3_NIGHT_PEN
+          } else {
+            ub[uffidx(d)] <- 0; ub[unfidx(d)] <- 0
+          }
+        }
+      }
+      if (nGAP > 0L) obj[(gapoff + 1L):(gapoff + nGAP)] <- -NIGHT_GAP_PEN
       # Green-only phase: same treatment for the two day slots, which are hard
       # equalities in the fill phase but must be allowed to go unfilled here.
       # Both penalties sit far above every fairness coefficient (max 5), so the
@@ -1028,20 +1125,44 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # join this loop or two people can share one slot on the same day.
       uniq_slots <- if (green_only) c(S_APP1, S_APP2, S_ROAM, S_NIGHT)
                     else            c(S_ROAM, S_NIGHT)
+      # Coverage sums run over the team that owns the slot that day.
+      micu_of <- function(d) which(micu_mat[, d])
+      fc3_of  <- function(d) which(fc3_mat[, d])
       for (d in seq_len(nD)) {
-        for (s in uniq_slots) {
-          add_con(xidx(seq_len(nP), d, s), rep(1, nP), "<=", 1)
+        mp <- micu_of(d)
+        if (length(mp)) for (s in uniq_slots)
+          add_con(xidx(mp, d, s), rep(1, length(mp)), "<=", 1)
+        # FC3: Day1, Day2, Night each at most one person.
+        fp <- fc3_of(d)
+        if (length(fp)) for (s in c(S_APP1, S_APP2, S_NIGHT))
+          add_con(xidx(fp, d, s), rep(1, length(fp)), "<=", 1)
+      }
+
+      # ── C_fc3: FC3 coverage (always SOFT) ─────────────────────────────────────
+      #   uff[d] + Σ x[FC3,d,Day1]  ≥ 1      (penalised hole)
+      #   unf[d] + Σ x[FC3,d,Night] ≥ 1      (penalised hole)
+      #   Σ x[FC3,d,Day2] ≤ Σ x[FC3,d,Day1]  (no second day person without a first)
+      # FC3 position 3 does not exist: ub = 0 for FC3 person-days.
+      if (any_fc3) {
+        for (d in seq_len(nD)) {
+          fp <- fc3_of(d)
+          if (!length(fp)) next
+          ub[xidx(fp, d, S_ROAM)] <- 0
+          add_con(c(uffidx(d), xidx(fp, d, S_APP1)), rep(1, length(fp) + 1L), ">=", 1)
+          add_con(c(unfidx(d), xidx(fp, d, S_NIGHT)), rep(1, length(fp) + 1L), ">=", 1)
+          add_con(c(xidx(fp, d, S_APP2), xidx(fp, d, S_APP1)),
+                  c(rep(1, length(fp)), rep(-1, length(fp))), "<=", 0)
         }
       }
 
       if (!green_only) {
-        # ── C2: APP1 always filled — Σ_p x[p,d,APP1] = 1 ──────────────────────
-        for (d in seq_len(nD))
-          add_con(xidx(seq_len(nP), d, S_APP1), rep(1, nP), "=", 1)
+        # ── C2: APP1 always filled — Σ_{p∈MICU} x[p,d,APP1] = 1 ───────────────
+        for (d in seq_len(nD)) { mp <- micu_of(d)
+          add_con(xidx(mp, d, S_APP1), rep(1, length(mp)), "=", 1) }
 
-        # ── C2b: APP2 always filled — Σ_p x[p,d,APP2] = 1 ─────────────────────
-        for (d in seq_len(nD))
-          add_con(xidx(seq_len(nP), d, S_APP2), rep(1, nP), "=", 1)
+        # ── C2b: APP2 always filled — Σ_{p∈MICU} x[p,d,APP2] = 1 ──────────────
+        for (d in seq_len(nD)) { mp <- micu_of(d)
+          add_con(xidx(mp, d, S_APP2), rep(1, length(mp)), "=", 1) }
       } else {
         # ── C2/C2b (SOFT, green-only phase) ───────────────────────────────────
         # Exactly the C3 night-coverage form: uf[d] + Σ_p x[p,d,slot] ≥ 1 forces
@@ -1050,10 +1171,11 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         # objective. A day with fewer than two green volunteers simply cannot be
         # fully covered, and that hole is the intended output of this phase.
         for (d in seq_len(nD)) {
-          add_con(c(uf1idx(d), xidx(seq_len(nP), d, S_APP1)),
-                  rep(1, nP + 1L), ">=", 1)
-          add_con(c(uf2idx(d), xidx(seq_len(nP), d, S_APP2)),
-                  rep(1, nP + 1L), ">=", 1)
+          mp <- micu_of(d)
+          add_con(c(uf1idx(d), xidx(mp, d, S_APP1)),
+                  rep(1, length(mp) + 1L), ">=", 1)
+          add_con(c(uf2idx(d), xidx(mp, d, S_APP2)),
+                  rep(1, length(mp) + 1L), ">=", 1)
         }
       }
 
@@ -1064,8 +1186,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # objective penalty −UNSTAFFED_NIGHT_PEN·uns[d] drives the solver to staff
       # every night it feasibly can.
       for (d in seq_len(nD)) {
-        add_con(c(unsidx(d), xidx(seq_len(nP), d, S_NIGHT)),
-                rep(1, nP + 1L), ">=", 1)
+        mp <- micu_of(d)
+        add_con(c(unsidx(d), xidx(mp, d, S_NIGHT)),
+                rep(1, length(mp) + 1L), ">=", 1)
       }
 
       # (The old C4 no-double-book rows are gone: work[p,d] = Σ_s x[p,d,s] with
@@ -1361,7 +1484,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       #   ss[p,d] ≤ 1 - x[p,d-1,N]   (= 1 when d=1, implicit via ub)
       #   ss[p,d] ≥ x[p,d,N] - x[p,d-1,N]   (= x[p,d,N] when d=1)
       # PP-consecutive rule: Σ_{d∈PP_k ∪ PP_{k+1}} ss[p,d] ≤ 1  for k=1..nPP-1
-      if (add_c11b) {
+      # ss definitions are always built: the night-gap preference uses them even
+      # in tiers that drop the hard C11b rule.
+      {
         for (pi in seq_len(nP)) {
           for (di in seq_len(nD)) {
             si <- ssidx(pi, di)
@@ -1378,12 +1503,24 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             }
           }
         }
+      }
+      # Hard: ≤ C11B_MAX_STARTS stretch starts across any two consecutive PPs.
+      if (add_c11b) {
         for (pi in seq_len(nP)) {
           for (k in seq_len(nrow(PAY_PERIODS) - 1L)) {
             dk_idx  <- which(dates_vec >= PAY_PERIODS$start[k]   & dates_vec <= PAY_PERIODS$end[k])
             dk1_idx <- which(dates_vec >= PAY_PERIODS$start[k+1L] & dates_vec <= PAY_PERIODS$end[k+1L])
             cols    <- ssidx(pi, c(dk_idx, dk1_idx))
-            add_con(cols, rep(1L, length(cols)), "<=", 1L)
+            add_con(cols, rep(1L, length(cols)), "<=", C11B_MAX_STARTS)
+          }
+        }
+      }
+      # Soft: gap[p,k] ≥ Σ_{d=k}^{k+GW-1} ss[p,d] − 1  (excess starts in a window).
+      if (nGAP > 0L) {
+        for (pi in seq_len(nP)) {
+          for (k in seq_len(nGWin)) {
+            add_con(c(ssidx(pi, k + 0:(GW - 1L)), gapidx(pi, k)),
+                    c(rep(1, GW), -1), "<=", 1)
           }
         }
       }
@@ -1399,9 +1536,10 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             # fell through to a heavily relaxed tier and produced a far worse
             # schedule. The fill phase enforces it instead. The ceiling always
             # applies.
+            if (act_frac[pi] <= 0) next
             if (!green_only)
-              add_con(cols, rep(1L, length(cols)), ">=", MIN_WKND_HARD)
-            add_con(cols, rep(1L, length(cols)), "<=", MAX_WKND_HARD)
+              add_con(cols, rep(1L, length(cols)), ">=", scale_floor(MIN_WKND_HARD, pi))
+            add_con(cols, rep(1L, length(cols)), "<=", scale_ceil(MAX_WKND_HARD, pi))
           }
         }
       }
@@ -1414,10 +1552,11 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           # days alone - a 3-night stretch needs 3 consecutive green days, which
           # scattered requests rarely provide. Enforcing it in the green-only
           # phase was measured to make tier 1 infeasible.
+          if (act_frac[pi] <= 0) next
           if (!is.null(night_min_hard) && !green_only)
-            add_con(cols, rep(1L, nD), ">=", night_min_hard)
+            add_con(cols, rep(1L, nD), ">=", scale_floor(night_min_hard, pi))
           if (!is.null(night_max_hard))
-            add_con(cols, rep(1L, nD), "<=", night_max_hard)
+            add_con(cols, rep(1L, nD), "<=", scale_ceil(night_max_hard, pi))
         }
       }
 
@@ -1437,7 +1576,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # Reserving matters: if the green-only phase gave a holiday slot to someone
       # ELSE, the fill phase would pin two people into one slot and C2 would make
       # the model infeasible.
-      slot_idx <- c(APP1 = S_APP1, APP2 = S_APP2, Roaming = S_ROAM, Night = S_NIGHT)
+      slot_idx <- SLOT_POS
       n_defer <- 0L
       for (ds in names(HOLIDAYS)) {
         d_hol <- as.Date(ds)
@@ -1469,8 +1608,10 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           n_defer))
 
       # ── C14: Fairness min/max bounds ─────────────────────────────────────────
+      # Part-roster people (new starters) are excluded: their totals are
+      # smaller by construction and would pin the min side of every spread.
       if (add_c14) {
-        for (pi in seq_len(nP)) {
+        for (pi in which(full_roster)) {
           night_cols <- xidx(pi, seq_len(nD), S_NIGHT)
           all_cols   <- x_slots(pi, seq_len(nD))
 
@@ -1589,14 +1730,14 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # for every night below the soft floor.
       for (pi in seq_len(nP)) {
         add_con(c(nsshidx(pi), xidx(pi, seq_len(nD), S_NIGHT)),
-                rep(1L, nD + 1L), ">=", MIN_NIGHTS_SOFT_TOTAL)
+                rep(1L, nD + 1L), ">=", round(MIN_NIGHTS_SOFT_TOTAL * act_frac[pi]))
       }
 
       # ── C_ws: Weekend soft-minimum — ws_short[p] + Σ_{d=Sat/Sun} work[p,d] ≥ MIN
       for (pi in seq_len(nP)) {
         wknd_cols <- wknd_cols_of(pi)
         add_con(c(wsshidx(pi), wknd_cols),
-                rep(1L, length(wknd_cols) + 1L), ">=", MIN_WKND_SOFT_TOTAL)
+                rep(1L, length(wknd_cols) + 1L), ">=", round(MIN_WKND_SOFT_TOTAL * act_frac[pi]))
       }
 
       # ── C_ymax: Yellow-day fairness — Σ_{d in yellow(p)} work[p,d] ≤ I_MAX_YELLOW
@@ -1641,7 +1782,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # day is never taken back by the fill phase, which is what makes the
       # two-button workflow explainable: what you saw in phase 1 is what you keep.
       if (!is.null(pinned) && nrow(pinned) > 0L) {
-        slot_num <- c(APP1 = S_APP1, APP2 = S_APP2, Roaming = S_ROAM, Night = S_NIGHT)
+        slot_num <- SLOT_POS
         n_pin <- 0L
         for (i in seq_len(nrow(pinned))) {
           pi_ <- which(STAFF == pinned$person[i])
@@ -1736,7 +1877,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
                         if (!is.null(ub) && is.finite(ub)) sprintf("  (max: %.1f)", ub) else ""
                       }))
 
-      list(sol = sol, nP = nP, nD = nD, nS = nS, nX = nX, xidx = xidx, dates_vec = dates_vec)
+      list(sol = sol, nP = nP, nD = nD, nS = nS, nX = nX, xidx = xidx, dates_vec = dates_vec,
+           team_mat = team_mat)
     },
 
     # ── Translate binary solution vector into schedule data structures ──────────
@@ -1749,7 +1891,13 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       nS        <- res$nS
       dates_vec <- res$dates_vec
 
-      SLOT_NAMES <- c("APP1", "APP2", "Roaming", "Night")
+      team_mat <- if (!is.null(res$team_mat)) res$team_mat
+                  else private$team_matrix(dates_vec)
+      slot_name <- function(p, d, s) {
+        tm <- team_mat[p, d]
+        if (is.na(tm)) tm <- "MICU"
+        SLOT_BY_TEAM[[tm]][s]
+      }
 
       xs  <- sol[seq_len(res$nX)]
       xs[is.na(xs)] <- 0
@@ -1763,7 +1911,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       for (k in seq_along(on)) {
         person <- STAFF[p_i[k]]
         ds     <- as.character(dates_vec[d_i[k]])
-        self$schedule[[ds]][[SLOT_NAMES[s_i[k]]]] <- person
+        sn <- slot_name(p_i[k], d_i[k], s_i[k])
+        if (is.na(sn)) next   # FC3 position 3 is ub = 0, never set
+        self$schedule[[ds]][[sn]] <- person
         pp <- pps[d_i[k]]
         if (!is.na(pp))
           self$pp_counts[[person]][[pp]] <- self$pp_counts[[person]][[pp]] + 1L
@@ -1777,7 +1927,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         self$person_nights[[person]] <- n_days
         self$person_shifts[[person]] <- data.frame(
           date = dates_vec[d_i[day_sel]],
-          slot = SLOT_NAMES[s_i[day_sel]],
+          slot = vapply(day_sel, function(k) slot_name(p_i[k], d_i[k], s_i[k]),
+                        character(1L)),
           stringsAsFactors = FALSE)
       }
 
@@ -1870,7 +2021,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
     greedy_aesthetic_pass = function(max_passes = 6L, green_only = FALSE,
                                      pinned = NULL) {
       dates_vec  <- sort(as.Date(names(self$schedule)))
-      slot_names <- c("APP1", "APP2", "Roaming", "Night")
+      slot_names <- SLOTS
 
       # NULL/NA/length-safe slot occupant lookup.
       occ <- function(day, s) { v <- day[[s]]; if (length(v) != 1L || is.na(v)) NA_character_ else v }
@@ -1934,7 +2085,18 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         if (green_only || !length(vec)) return(0)
         GREEN_SWAP_PTS * sum(names(vec) %in% green_key[[P]])
       }
-      total_score <- function(P, vec) run_score(vec) + green_score(P, vec)
+      # Night-stretch spacing, mirroring the ILP's NIGHT_GAP penalty: each extra
+      # stretch start inside a NIGHT_GAP_WINDOW-day window costs points, so a
+      # swap cannot buy a nicer run by bunching night stretches together.
+      gap_score <- function(vec) {
+        if (!length(vec)) return(0)
+        nts <- sort(as.integer(as.Date(names(vec)[vec %in% NIGHT_SLOTS])))
+        if (length(nts) < 2L) return(0)
+        st <- nts[!((nts - 1L) %in% nts)]
+        if (length(st) < 2L) return(0)
+        -GAP_SWAP_PTS * sum(diff(st) < NIGHT_GAP_WINDOW)
+      }
+      total_score <- function(P, vec) run_score(vec) + green_score(P, vec) + gap_score(vec)
 
       # ── Days this pass may not move a shift ONTO ─────────────────────────────
       # The green-only phase must never place anyone on a non-green day, so its
@@ -2081,10 +2243,10 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       self$pp_counts <- setNames(lapply(STAFF, function(p) zero_pp), STAFF)
       for (ds in names(self$schedule)) {
         d <- as.Date(ds); pp <- get_pp(d); day <- self$schedule[[ds]]
-        for (s in c("APP1", "APP2", "Roaming", "Night")) {
+        for (s in SLOTS) {
           p <- day[[s]]; if (length(p) != 1L || is.na(p)) next
           if (!is.na(pp)) self$pp_counts[[p]][[pp]] <- self$pp_counts[[p]][[pp]] + 1L
-          if (s == "Night") self$person_nights[[p]] <- sort(c(self$person_nights[[p]], d))
+          if (s %in% NIGHT_SLOTS) self$person_nights[[p]] <- sort(c(self$person_nights[[p]], d))
           else self$person_shifts[[p]] <- rbind(self$person_shifts[[p]],
                  data.frame(date = d, slot = s, stringsAsFactors = FALSE))
         }
@@ -2103,7 +2265,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       is_working_p <- function(person, d) {
         day <- self$schedule[[format(d, "%Y-%m-%d")]]
         if (is.null(day)) return(FALSE)
-        isTRUE(person %in% c(day$APP1, day$APP2, day$Night, day$Roaming))
+        isTRUE(person %in% unlist(day[SLOTS]))
       }
 
       had_night_recent <- function(person, d) {
@@ -2111,7 +2273,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         for (k in 1:2) {
           ps <- format(d - k, "%Y-%m-%d")
           if (isTRUE(ps %in% names(self$schedule)) &&
-              isTRUE(self$schedule[[ps]]$Night == person))
+              isTRUE(person %in% unlist(self$schedule[[ps]][NIGHT_SLOTS])))
             return(TRUE)
         }
         FALSE
@@ -2156,6 +2318,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           deficit <- tgt$sched_target - self$pp_counts[[person]][[pp]]
           if (!isTRUE(deficit > 0L)) next
           if (private$is_blocked(person, d)) next
+          if (!identical(team_of(person, d), "MICU")) next   # Roaming is MICU-only
           if (is_working_p(person, d)) next
           if (had_night_recent(person, d)) next
           if (would_exceed_consec(person, d)) next
