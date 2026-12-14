@@ -156,6 +156,10 @@ SOLVER_THREADS   <- tryCatch(max(1L, parallel::detectCores() - 1L),
 # (0–1, default 0.05). Higher = finds a first incumbent faster on this large,
 # hard-to-seed MIP — the closest available substitute for a warm start.
 SOLVER_HEURISTIC_EFFORT <- 0.4
+# Seed every full solve with a pay-period-by-pay-period rolling-horizon
+# schedule (see SchedulerLP$warm_start). The cold-started two-team model was
+# measured to stall at its first feasible point, everyone on their floors.
+WARM_START <- TRUE
 # Soft-minimum total shift counts per person across the FULL schedule.
 # The solver penalises falling below these floors in the objective but they
 # are not hard constraints — availability/vacation may prevent reaching them.
