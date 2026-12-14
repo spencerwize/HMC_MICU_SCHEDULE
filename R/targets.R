@@ -105,8 +105,15 @@ compute_targets <- function(time_off) {
                           max(0L, min(floor_val, sched_target))
                         }
 
+          # Not on any team roster this PP (not started yet, or gone): owes
+          # nothing and is never scheduled.
+          active <- !is.na(team_in_pp(person, pp_name))
+          if (!active) { target <- 0L; sched_target <- 0L; soft_min <- 0L }
+
           list(
             pp_name      = pp_name,
+            active       = active,
+            team         = team_in_pp(person, pp_name),
             avail        = avail,
             credited     = credited,
             target       = target,

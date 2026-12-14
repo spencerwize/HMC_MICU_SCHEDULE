@@ -5,8 +5,9 @@
 # Startup default — overwritten dynamically by parse_time_off() from the
 # sheet's column headers. Edit this only if you need a fallback when the
 # sheet is unavailable at app startup (e.g. for the cal_person picker).
-STAFF <- c("Katie", "John", "Hayden", "Todd", "Caroline",
-           "Isabel", "Kristin", "Mandie", "Maureen", "Radha")
+STAFF <- c("Katie", "Hayden", "John", "Maureen", "Mandie", "Caroline",
+           "Kristin", "Radha", "Jamie", "Todd", "Kennedy", "Matt", "Preet",
+           "Jen", "Rose", "Katia")
 
 # Column index (1-based) in Time_Off_Requests.xlsx
 STAFF_COL_MAP <- c(
@@ -41,8 +42,74 @@ HOLIDAY_NAMES <- c("2026-05-25" = "Memorial Day",
                    "2026-07-04" = "July 4th")
 
 
-SLOTS     <- c("APP1", "APP2", "Roaming", "Night")
-DAY_SLOTS <- c("APP1", "APP2", "Roaming")
+# ── Slots ─────────────────────────────────────────────────────────────────────
+# Two teams, each with its own slots:
+#   MICU : APP1, APP2 (required), Roaming (optional), Night
+#   FC3  : FC3_Day1 (target: always filled), FC3_Day2 (optional), FC3_Night
+# Team membership changes per pay period (see TEAMS / team_of()). It does not
+# change anyone's pay-period target or any per-person rule: an FC3 night is a
+# night for every night rule, an FC3 day is a work day for every day rule.
+MICU_SLOTS  <- c("APP1", "APP2", "Roaming", "Night")
+FC3_SLOTS   <- c("FC3_Day1", "FC3_Day2", "FC3_Night")
+SLOTS       <- c(MICU_SLOTS, FC3_SLOTS)
+DAY_SLOTS   <- c("APP1", "APP2", "Roaming", "FC3_Day1", "FC3_Day2")
+NIGHT_SLOTS <- c("Night", "FC3_Night")
+
+# Display labels (Excel headers, UI). Internal names stay identifier-safe.
+SLOT_LABELS <- c(APP1 = "APP1", APP2 = "APP2", Roaming = "Roaming", Night = "Night",
+                 FC3_Day1 = "FC3 Day 1", FC3_Day2 = "FC3 Day 2",
+                 FC3_Night = "FC3 Night")
+
+# The ILP has 4 slot positions per (person, day). Their meaning depends on the
+# team the person is on that day: position 3 does not exist on FC3.
+SLOT_BY_TEAM <- list(
+  MICU = c("APP1", "APP2", "Roaming", "Night"),
+  FC3  = c("FC3_Day1", "FC3_Day2", NA_character_, "FC3_Night")
+)
+# Slot name -> ILP position (1..4) and -> team.
+SLOT_POS  <- c(APP1 = 1L, APP2 = 2L, Roaming = 3L, Night = 4L,
+               FC3_Day1 = 1L, FC3_Day2 = 2L, FC3_Night = 4L)
+SLOT_TEAM <- c(APP1 = "MICU", APP2 = "MICU", Roaming = "MICU", Night = "MICU",
+               FC3_Day1 = "FC3", FC3_Day2 = "FC3", FC3_Night = "FC3")
+
+# ── Teams per pay period ──────────────────────────────────────────────────────
+# NULL = single-team schedule (everyone MICU, everyone active every PP).
+# Otherwise a list  PP name -> list(MICU = <names>, FC3 = <names>). Anyone in
+# the request sheet but absent from a PP's roster is INACTIVE that PP (not yet
+# started, or gone): never scheduled, target 0. Set from SHEET_CONFIGS.
+TEAMS <- NULL
+
+#' Team of `person` on date `d`: "MICU", "FC3", or NA (inactive / off roster).
+team_of <- function(person, d) {
+  if (is.null(TEAMS)) return("MICU")
+  pp <- get_pp(d)
+  if (is.na(pp) || is.null(TEAMS[[pp]])) return("MICU")
+  r <- TEAMS[[pp]]
+  if (person %in% r$FC3)  return("FC3")
+  if (person %in% r$MICU) return("MICU")
+  NA_character_
+}
+
+#' Team of `person` in pay period `pp` (name). Same semantics as team_of().
+team_in_pp <- function(person, pp) {
+  if (is.null(TEAMS) || is.null(TEAMS[[pp]])) return("MICU")
+  r <- TEAMS[[pp]]
+  if (person %in% r$FC3)  return("FC3")
+  if (person %in% r$MICU) return("MICU")
+  NA_character_
+}
+
+#' Fraction of the schedule's pay periods `person` is active in (0..1).
+active_fraction <- function(person) {
+  if (is.null(TEAMS)) return(1)
+  mean(vapply(PAY_PERIODS$name, function(pp) !is.na(team_in_pp(person, pp)),
+              logical(1L)))
+}
+
+#' TRUE when the schedule has an FC3 team anywhere.
+has_fc3 <- function() {
+  !is.null(TEAMS) && any(vapply(TEAMS, function(r) length(r$FC3) > 0L, logical(1L)))
+}
 
 # Per-person soft minimum shifts per pay period.
 # People listed here are deprioritised once they reach their soft floor but can
@@ -98,6 +165,11 @@ MIN_WKND_SOFT_TOTAL   <- 11L  # total Saturday + Sunday shifts per person
 # Hard per-person bounds on total night shifts across the full schedule.
 MIN_NIGHTS_HARD <- 8L
 MAX_NIGHTS_HARD <- 12L
+# Two-team (MICU + FC3) schedules staff two nights a day: ~196 nights over ~15
+# FTE is ~13 per person, so the ceiling rises to 14 there. Every night ceiling
+# (the relaxation tiers, validation) goes through night_ceiling().
+MAX_NIGHTS_HARD_FC3 <- 14L
+night_ceiling <- function() if (has_fc3()) MAX_NIGHTS_HARD_FC3 else MAX_NIGHTS_HARD
 
 # Hard per-person bounds on total weekend (Sat+Sun) shifts across the full schedule.
 MIN_WKND_HARD <- 8L
@@ -109,6 +181,24 @@ MAX_WKND_HARD <- 13L
 # legally cover it. Set well above the fairness/aesthetic coefficients so coverage
 # always wins over distribution niceties.
 UNSTAFFED_NIGHT_PEN <- 100
+
+# ── FC3 coverage ──────────────────────────────────────────────────────────────
+# FC3 needs one day and one night every day (a second day person is optional).
+# Unlike MICU APP1/APP2, FC3 slots are never hard-required - an FC3 roster of 4
+# cannot cover 28 shifts per PP - so an empty slot is allowed but priced at the
+# same level as an unstaffed MICU night: fill it whenever anyone can legally.
+UNFILLED_FC3_DAY_PEN   <- 100
+UNFILLED_FC3_NIGHT_PEN <- 100
+FC3_DAY2_FILL_WEIGHT   <- 1.5   # optional second FC3 day, priced like Roaming
+
+# ── Night-stretch spacing (C11b) ──────────────────────────────────────────────
+# Hard: at most C11B_MAX_STARTS night-stretch starts in any two consecutive pay
+# periods (was 1; two nights a day across two teams needs more stretches).
+# Soft: each extra stretch start inside any NIGHT_GAP_WINDOW-day window costs
+# NIGHT_GAP_PEN, so stretches are spread out as far as the schedule allows.
+C11B_MAX_STARTS  <- 2L
+NIGHT_GAP_WINDOW <- 14L
+NIGHT_GAP_PEN    <- 3.0
 
 # ── Green-first scheduling weights ────────────────────────────────────────────
 # GREEN-ONLY PHASE. APP1/APP2 relax from hard equalities to soft coverage, so an
@@ -219,7 +309,7 @@ BLOCKED_TYPES <- c("off", "vac", "cme", "pto")
 # Anyone here who later appears in the request sheet is picked up from the sheet
 # instead and silently dropped from this list, so a name can be left here across
 # the transition without creating a duplicate column.
-PENDING_STAFF <- c("Matt", "Jen", "Kennedy", "Preet", "Rose", "Katia")
+PENDING_STAFF <- character(0)   # everyone is now in the request sheet
 
 # ── Explicitly-neutral ("yellow") keywords ────────────────────────────────────
 # The sheet's Rules tab defines Yellow as "Avoid Assigning Work If Possible" -
@@ -328,7 +418,7 @@ is_weekend <- function(d) {
 # `slot` accepts the slot names in SLOTS. Vectorised over both arguments.
 is_weekend_shift <- function(d, slot) {
   wd <- weekdays(as.Date(d, origin = "1970-01-01"))
-  (wd == "Friday" & slot == "Night") | (wd %in% c("Saturday", "Sunday"))
+  (wd == "Friday" & slot %in% NIGHT_SLOTS) | (wd %in% c("Saturday", "Sunday"))
 }
 
 all_dates <- function() {
