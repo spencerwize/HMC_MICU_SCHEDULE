@@ -101,15 +101,7 @@ server <- function(input, output, session) {
   # phase reuses the scheduler object the green phase produced.
   prepare_inputs <- function(sheet_key) {
     cfg <- SHEET_CONFIGS[[sheet_key]]
-    if (!is.null(cfg)) {
-      SCHEDULE_START <<- cfg$schedule_start
-      SCHEDULE_END   <<- cfg$schedule_end
-      PAY_PERIODS    <<- cfg$pay_periods
-      HOLIDAYS       <<- cfg$holidays
-      HOLIDAY_DATES  <<- if (!is.null(cfg$holiday_dates)) cfg$holiday_dates
-                         else as.Date(names(cfg$holidays))
-      HOLIDAY_NAMES  <<- cfg$holiday_names
-    }
+    apply_sheet_config(cfg)
     selected_sheet <- if (nzchar(sheet_key)) sheet_key else NULL
     time_off <- parse_time_off(TIMEOFF_GSHEET_URL, sheet = selected_sheet)
     targets  <- compute_targets(time_off)

@@ -35,12 +35,61 @@ TIMEOFF_GSHEET_URL <- "https://docs.google.com/spreadsheets/d/1dXiGuI0Ri6ogt3RqJ
 
 # Known tab names in the Google Sheet — pre-populates the sheet dropdown so
 # it works immediately without API auth. Add/remove names to match the workbook.
-TIMEOFF_SHEETS <- c("Oct26-Jan31")
+TIMEOFF_SHEETS <- c("2027 Feb1-April25", "Oct26-Jan31")
 
 # Per-sheet schedule configurations.
 # Each entry maps a sheet tab name to the date range, pay periods, holiday
 # pre-seeds, and calendar month choices that apply to that period.
 SHEET_CONFIGS <- list(
+  # ── Feb 1 – May 9, 2027: first two-team (MICU + FC3) schedule ─────────────
+  # 7 fourteen-day pay periods from Mon Feb 1. NOTE: the request tab is named
+  # "Feb1-April25" and its rows stop at Apr 25; dates Apr 26 – May 9 (PP7) have
+  # no rows, so they read as yellow (schedulable in the fill phase only) until
+  # rows are added to the sheet.
+  #
+  # `teams`: per-PP roster. Anyone not listed in a PP is inactive that PP
+  # (Jen starts PP5, Katia starts PP6). Teams are STRICT: FC3 people work only
+  # FC3 slots that PP and MICU people only MICU slots.
+  "2027 Feb1-April25" = list(
+    schedule_start = as.Date("2027-02-01"),
+    schedule_end   = as.Date("2027-05-09"),
+    pay_periods = data.frame(
+      name  = c("PP1","PP2","PP3","PP4","PP5","PP6","PP7"),
+      start = as.Date(c("2027-02-01","2027-02-15","2027-03-01","2027-03-15",
+                        "2027-03-29","2027-04-12","2027-04-26")),
+      end   = as.Date(c("2027-02-14","2027-02-28","2027-03-14","2027-03-28",
+                        "2027-04-11","2027-04-25","2027-05-09")),
+      stringsAsFactors = FALSE
+    ),
+    teams = list(
+      PP1 = list(FC3  = c("Rose","Kennedy","Katie","Caroline"),
+                 MICU = c("Hayden","John","Maureen","Mandie","Kristin","Radha",
+                          "Todd","Matt","Preet","Jamie")),
+      PP2 = list(FC3  = c("Matt","Preet","Jamie","John"),
+                 MICU = c("Hayden","Maureen","Katie","Caroline","Kennedy","Rose",
+                          "Radha","Todd","Mandie","Kristin")),
+      PP3 = list(FC3  = c("Mandie","Kristin","Radha","Hayden"),
+                 MICU = c("Rose","Kennedy","Katie","Caroline","Matt","Preet",
+                          "Jamie","John","Maureen","Todd")),
+      PP4 = list(FC3  = c("Maureen","Todd","Rose","Kennedy"),
+                 MICU = c("Katie","Caroline","Matt","Preet","Jamie","John",
+                          "Mandie","Kristin","Radha","Hayden")),
+      PP5 = list(FC3  = c("Caroline","Katie","Preet","Jamie","Kristin"),
+                 MICU = c("Jen","Rose","Kennedy","Maureen","Todd","Hayden",
+                          "Radha","John","Matt","Mandie")),
+      PP6 = list(FC3  = c("Matt","John","Mandie","Radha","Jen","Rose"),
+                 MICU = c("Katia","Kennedy","Katie","Caroline","Preet","Jamie",
+                          "Kristin","Hayden","Maureen","Todd")),
+      PP7 = list(FC3  = c("Kristin","Hayden","Maureen","Todd","Katia","Kennedy"),
+                 MICU = c("Katie","Caroline","Rose","Matt","Preet","Jamie",
+                          "John","Mandie","Radha","Jen"))
+    ),
+    holidays = list(),
+    holiday_dates = as.Date(character()),
+    holiday_names = character(0),
+    cal_months = c("February 2027" = "2027-02", "March 2027" = "2027-03",
+                   "April 2027"    = "2027-04", "May 2027"   = "2027-05")
+  ),
   # ── Oct 26, 2026 – Jan 31, 2027 ────────────────────────────────────────────
   # Matches the "Oct26-Jan31" tab of the Red/Yellow/Green REQUESTS sheet:
   # 98 contiguous days = exactly 7 fourteen-day pay periods from Oct 26.
@@ -122,6 +171,21 @@ SHEET_CONFIGS <- list(
   )
 )
 
+# ── Apply one SHEET_CONFIGS entry to the schedule globals ─────────────────────
+# Shared by run_pipeline() and the Shiny server so both set the same globals.
+apply_sheet_config <- function(cfg) {
+  if (is.null(cfg)) return(invisible(FALSE))
+  SCHEDULE_START <<- cfg$schedule_start
+  SCHEDULE_END   <<- cfg$schedule_end
+  PAY_PERIODS    <<- cfg$pay_periods
+  HOLIDAYS       <<- cfg$holidays
+  HOLIDAY_DATES  <<- if (!is.null(cfg$holiday_dates)) cfg$holiday_dates
+                     else as.Date(names(cfg$holidays))
+  HOLIDAY_NAMES  <<- cfg$holiday_names
+  TEAMS          <<- cfg$teams          # NULL for single-team schedules
+  invisible(TRUE)
+}
+
 # Legacy env-var fallback (used by run_schedule.R)
 TIMEOFF_DEFAULT_SOURCE <- Sys.getenv("TIMEOFF_SOURCE",
                                      unset = TIMEOFF_GSHEET_URL)
@@ -159,13 +223,7 @@ run_pipeline <- function(path          = TIMEOFF_DEFAULT_SOURCE,
   if (is.null(sheet) && length(TIMEOFF_SHEETS)) sheet <- TIMEOFF_SHEETS[1]
   cfg <- if (!is.null(sheet)) SHEET_CONFIGS[[sheet]] else NULL
   if (!is.null(cfg)) {
-    SCHEDULE_START <<- cfg$schedule_start
-    SCHEDULE_END   <<- cfg$schedule_end
-    PAY_PERIODS    <<- cfg$pay_periods
-    HOLIDAYS       <<- cfg$holidays
-    HOLIDAY_DATES  <<- if (!is.null(cfg$holiday_dates)) cfg$holiday_dates
-                       else as.Date(names(cfg$holidays))
-    HOLIDAY_NAMES  <<- cfg$holiday_names
+    apply_sheet_config(cfg)
     if (verbose)
       message(sprintf("Sheet '%s': %s to %s (%d days, %d pay periods)",
                       sheet, SCHEDULE_START, SCHEDULE_END,

@@ -85,12 +85,32 @@ parse_time_off <- function(path, sheet = NULL) {
   detected <- detected[!grepl("^[.]{3}[0-9]+$", detected)]
   detected <- detected[!tolower(detected) %in%
                          c("day", "days", "weekday", "day of week", "dow", "notes")]
+  # A name repeated in the header (the 2027 tab lists "Jamie" twice) is one
+  # person: keep the first column, which is the one matched below.
+  dup <- unique(detected[duplicated(detected)])
+  if (length(dup))
+    message("NOTE: duplicate staff column(s) ", paste(dup, collapse = ", "),
+            " - using the first occurrence.")
+  detected <- unique(detected)
   if (length(detected) > 0) {
     STAFF <<- detected
     message("Staff detected from sheet (", length(STAFF), "): ",
             paste(STAFF, collapse = ", "))
   }
   result <- setNames(lapply(STAFF, function(p) empty_df()), STAFF)
+
+  # Team rosters must name people the sheet actually has.
+  if (!is.null(TEAMS)) {
+    rostered <- unique(unlist(lapply(TEAMS, function(r) c(r$MICU, r$FC3))))
+    missing  <- setdiff(rostered, STAFF)
+    if (length(missing))
+      message("WARNING: rostered but not in the request sheet (not scheduled): ",
+              paste(missing, collapse = ", "))
+    idle <- setdiff(STAFF, rostered)
+    if (length(idle))
+      message("NOTE: in the request sheet but on no team roster (never scheduled): ",
+              paste(idle, collapse = ", "))
+  }
 
   # ── Parse dates ────────────────────────────────────────────────────────────
   dates <- coerce_dates(raw[[date_col]])
