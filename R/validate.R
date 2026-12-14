@@ -55,6 +55,45 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
     }
   }
 
+  # ── 2b. FC3 coverage ─────────────────────────────────────────────────────
+  # FC3 is never hard-required (holes are accepted where the roster is too
+  # small), so an empty FC3 day/night slot is always a warning.
+  fc3_on <- function(d) {
+    if (is.null(TEAMS)) return(FALSE)
+    pp <- get_pp(d); !is.na(pp) && length(TEAMS[[pp]]$FC3) > 0L
+  }
+  n_fc3_day <- 0L; n_fc3_night <- 0L
+  for (d in dates) {
+    d <- as_date(d)
+    if (!fc3_on(d)) next
+    if (is.na(get(d, "FC3_Day1")))  n_fc3_day   <- n_fc3_day + 1L
+    if (is.na(get(d, "FC3_Night"))) n_fc3_night <- n_fc3_night + 1L
+    if (!is.na(get(d, "FC3_Day2")) && is.na(get(d, "FC3_Day1")))
+      errors <- c(errors, sprintf("%s: FC3 Day 2 filled but FC3 Day 1 empty",
+                                  as.character(d)))
+  }
+  if (n_fc3_day + n_fc3_night > 0L)
+    warnings <- c(warnings, sprintf(
+      "FC3 unfilled: %d day slot(s), %d night slot(s)", n_fc3_day, n_fc3_night))
+
+  # ── 2c. Strict teams: every shift on the person's own team that PP ────────
+  if (!is.null(TEAMS)) {
+    for (d in dates) {
+      d <- as_date(d)
+      for (s in SLOTS) {
+        v <- get(d, s)
+        if (is.na(v)) next
+        tm <- team_of(v, d)
+        if (is.na(tm))
+          errors <- c(errors, sprintf("%s: %s works %s but is not on a roster that PP",
+                                      as.character(d), v, s))
+        else if (tm != SLOT_TEAM[[s]])
+          errors <- c(errors, sprintf("%s: %s (team %s) placed in %s slot %s",
+                                      as.character(d), v, tm, SLOT_TEAM[[s]], s))
+      }
+    }
+  }
+
   for (person in STAFF) {
     nights <- sort(sched_obj$person_nights[[person]])
 
@@ -102,7 +141,9 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
       has_day   <- any(sapply(DAY_SLOTS, function(s) {
         v <- get(d, s); !is.na(v) && v == person
       }))
-      has_night <- !is.na(get(d, "Night")) && get(d, "Night") == person
+      has_night <- any(vapply(NIGHT_SLOTS, function(s) {
+        v <- get(d, s); !is.na(v) && v == person
+      }, logical(1L)))
       if (has_day && has_night) {
         errors <- c(errors, sprintf(
           "%s: both day and night on %s", person, as.character(d)))
@@ -180,10 +221,10 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
       pp_k  <- PAY_PERIODS$name[k]
       pp_k1 <- PAY_PERIODS$name[k + 1L]
       n_starts <- sum(start_pps %in% c(pp_k, pp_k1), na.rm = TRUE)
-      if (n_starts > 1L) {
+      if (n_starts > C11B_MAX_STARTS) {
         add_c11b_finding(sprintf(
-          "%s: night stretches start in consecutive PPs %s and %s",
-          person, pp_k, pp_k1))
+          "%s: %d night stretches start across %s + %s (max %d)",
+          person, n_starts, pp_k, pp_k1, C11B_MAX_STARTS))
       }
     }
   }
@@ -192,14 +233,18 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
   # Absolute: no relaxation tier widens it. If the schedule cannot fit all nights
   # inside the band, nights are left UNSTAFFED instead - so a violation here is a
   # real bug, not a capacity symptom.
+  # Bounds are prorated for people on a roster for only part of the schedule.
   for (person in STAFF) {
+    fr <- active_fraction(person)
+    if (fr <= 0) next
+    n_min <- floor(MIN_NIGHTS_HARD * fr); n_max <- ceiling(night_ceiling() * fr)
     n_nights <- length(sched_obj$person_nights[[person]])
-    if (n_nights < MIN_NIGHTS_HARD)
+    if (n_nights < n_min)
       add_gap(sprintf("%s: only %d night shifts (min %d)",
-                      person, n_nights, MIN_NIGHTS_HARD))
-    else if (n_nights > MAX_NIGHTS_HARD)
+                      person, n_nights, n_min))
+    else if (n_nights > n_max)
       errors <- c(errors, sprintf("%s: %d night shifts exceeds max %d",
-                                  person, n_nights, MAX_NIGHTS_HARD))
+                                  person, n_nights, n_max))
   }
 
   # ── C5b: no night the day before an off / vacation / CME day ──────────────
@@ -251,19 +296,23 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
     nights <- sched_obj$person_nights[[person]]
     n_wknd <- sum(is_weekend_shift(sh$date, sh$slot)) +
               sum(is_weekend_shift(nights, "Night"))
-    if (n_wknd < MIN_WKND_HARD) {
+    fr <- active_fraction(person)
+    if (fr <= 0) next
+    w_min <- floor(MIN_WKND_HARD * fr); w_max <- ceiling(MAX_WKND_HARD * fr)
+    if (n_wknd < w_min) {
       add_gap(sprintf(
-        "%s: only %d weekend shifts (min %d)", person, n_wknd, MIN_WKND_HARD))
-    } else if (n_wknd > MAX_WKND_HARD) {
+        "%s: only %d weekend shifts (min %d)", person, n_wknd, w_min))
+    } else if (n_wknd > w_max) {
       errors <- c(errors, sprintf(
-        "%s: %d weekend shifts exceeds max %d", person, n_wknd, MAX_WKND_HARD))
+        "%s: %d weekend shifts exceeds max %d", person, n_wknd, w_max))
     }
   }
 
   # ── Soft: day-before-night flag ───────────────────────────────────────────
   for (d in dates[-length(dates)]) {
     d <- as_date(d)
-    tomorrow_night <- get(d + 1L, "Night")
+    for (ns in NIGHT_SLOTS) {
+    tomorrow_night <- get(d + 1L, ns)
     if (!is.na(tomorrow_night)) {
       for (s in DAY_SLOTS) {
         v <- get(d, s)
@@ -273,6 +322,7 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
             tomorrow_night, s, as.character(d), as.character(d + 1L)))
         }
       }
+    }
     }
   }
 

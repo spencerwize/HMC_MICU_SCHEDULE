@@ -198,7 +198,9 @@ server <- function(input, output, session) {
     } else {
       pp_names <- cfg$pay_periods$name
       p(sprintf(
-        "This tool builds a 12-hour rotating shift schedule for 10 APP staff covering %s – %s (%s–%s).",
+        "This tool builds a 12-hour rotating shift schedule for %d APP staff%s covering %s – %s (%s–%s).",
+        length(STAFF),
+        if (!is.null(cfg$teams)) " across the MICU and FC3 teams" else "",
         format(cfg$schedule_start, "%B %d, %Y"),
         format(cfg$schedule_end,   "%B %d, %Y"),
         pp_names[1], pp_names[length(pp_names)]
@@ -272,6 +274,12 @@ server <- function(input, output, session) {
     empty  <- function(x) is.null(x) || is.na(x) || x == ""
     unstaffed <- sum(vapply(all_ds, function(d) empty(sched[[d]]$Night),   logical(1L)))
     no_roam   <- sum(vapply(all_ds, function(d) empty(sched[[d]]$Roaming), logical(1L)))
+    fc3_ds    <- all_ds[vapply(all_ds, function(d) {
+      if (is.null(TEAMS)) return(FALSE)
+      pp <- get_pp(as.Date(d)); !is.na(pp) && length(TEAMS[[pp]]$FC3) > 0L
+    }, logical(1L))]
+    fc3_open  <- sum(vapply(fc3_ds, function(d) empty(sched[[d]]$FC3_Day1),  logical(1L))) +
+                 sum(vapply(fc3_ds, function(d) empty(sched[[d]]$FC3_Night), logical(1L)))
     tagList(
       tags$p(class = "text-muted small mb-2 fw-semibold", "Coverage Gaps"),
       tags$div(class = "d-flex justify-content-between",
@@ -281,7 +289,11 @@ server <- function(input, output, session) {
       tags$div(class = "d-flex justify-content-between",
         tags$span("No APP3 days:"),
         tags$span(as.character(no_roam),
-          class = if (no_roam == 0L) "text-success fw-bold" else "text-warning fw-bold"))
+          class = if (no_roam == 0L) "text-success fw-bold" else "text-warning fw-bold")),
+      if (length(fc3_ds)) tags$div(class = "d-flex justify-content-between",
+        tags$span("Open FC3 day/night slots:"),
+        tags$span(as.character(fc3_open),
+          class = if (fc3_open == 0L) "text-success fw-bold" else "text-danger fw-bold"))
     )
   })
 
@@ -354,6 +366,8 @@ server <- function(input, output, session) {
         bg <- switch(role,
           Day     = if (is_hol) "#FFFF99" else "#92D050",
           Night   = if (is_hol) "#FFFF99" else "#BDD7EE",
+          FC3     = if (is_hol) "#FFFF99" else "#E4DFEC",
+          "FC3 Night" = if (is_hol) "#FFFF99" else "#B4A7D6",
           CME     = "#FF6D01",
           OFF     = "#FFC7CE",
           PTO     = "#FF99CC",
@@ -437,6 +451,8 @@ server <- function(input, output, session) {
     role_colors <- c(
       Day     = "#92D050",
       Night   = "#BDD7EE",
+      FC3     = "#E4DFEC",
+      `FC3 Night` = "#B4A7D6",
       CME     = "#FF6D01",
       OFF     = "#FFC7CE",
       PTO     = "#FF99CC",

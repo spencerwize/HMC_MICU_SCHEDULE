@@ -9,7 +9,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Role vocabulary:
-#   "Day" | "Night"                      - assigned to a day or night shift
+#   "Day" | "Night"                      - assigned to a MICU day or night shift
+#   "FC3" | "FC3 Night"                  - assigned to an FC3 day or night shift
 #   "CME"                                — requested CME/conference day (blocked)
 #   "OFF"                                — requested day off or vacation (blocked)
 #   "Yellow"                             - marked Yellow: avoid assigning if possible
@@ -26,7 +27,8 @@ role_of <- function(person, d, schedule, time_off, granted_pto = NULL) {
         # All three day slots (APP1 / APP2 / Roaming) render as "Day". The slot
         # DISTINCTION still exists in the model and in the Schedule sheet's own
         # APP1/APP2/APP3 columns - this is purely how a person's own cell reads.
-        return(if (s == "Night") "Night" else "Day")
+        return(switch(s, Night = "Night", FC3_Night = "FC3 Night",
+                      FC3_Day1 = , FC3_Day2 = "FC3", "Day"))
     }
   }
   if (!is.null(granted_pto) && d %in% granted_pto[[person]]) return("PTO")
@@ -56,4 +58,4 @@ is_green_day <- function(person, d, time_off) {
 }
 
 # The four scheduling slots a role string can name, in display order.
-WORK_ROLES <- c("Day", "Night")
+WORK_ROLES <- c("Day", "Night", "FC3", "FC3 Night")
