@@ -35,22 +35,20 @@ TIMEOFF_GSHEET_URL <- "https://docs.google.com/spreadsheets/d/1dXiGuI0Ri6ogt3RqJ
 
 # Known tab names in the Google Sheet — pre-populates the sheet dropdown so
 # it works immediately without API auth. Add/remove names to match the workbook.
-TIMEOFF_SHEETS <- c("2027 Feb1-April25", "Oct26-Jan31")
+TIMEOFF_SHEETS <- c("2027 Feb1-May9", "Oct26-Jan31")
 
 # Per-sheet schedule configurations.
 # Each entry maps a sheet tab name to the date range, pay periods, holiday
 # pre-seeds, and calendar month choices that apply to that period.
 SHEET_CONFIGS <- list(
   # ── Feb 1 – May 9, 2027: first two-team (MICU + FC3) schedule ─────────────
-  # 7 fourteen-day pay periods from Mon Feb 1. NOTE: the request tab is named
-  # "Feb1-April25" and its rows stop at Apr 25; dates Apr 26 – May 9 (PP7) have
-  # no rows, so they read as yellow (schedulable in the fill phase only) until
-  # rows are added to the sheet.
+  # 7 fourteen-day pay periods from Mon Feb 1. The list key must match the
+  # request sheet's tab name exactly (renamed from "2027 Feb1-April25").
   #
   # `teams`: per-PP roster. Anyone not listed in a PP is inactive that PP
   # (Jen starts PP5, Katia starts PP6). Teams are STRICT: FC3 people work only
   # FC3 slots that PP and MICU people only MICU slots.
-  "2027 Feb1-April25" = list(
+  "2027 Feb1-May9" = list(
     schedule_start = as.Date("2027-02-01"),
     schedule_end   = as.Date("2027-05-09"),
     pay_periods = data.frame(

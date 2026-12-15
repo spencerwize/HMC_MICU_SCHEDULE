@@ -56,8 +56,16 @@ parse_time_off <- function(path, sheet = NULL) {
     }
   }
 
-  if (is.null(raw) || nrow(raw) == 0)
+  if (is.null(raw) || nrow(raw) == 0) {
+    # Without this the run carries on with NO requests: every day reads as
+    # yellow and the green-only phase reports 0 green days, which looks like a
+    # data problem rather than a tab-name mismatch.
+    message("WARNING: no request data could be read",
+            if (!is.null(sheet)) sprintf(" from tab '%s'", sheet) else "", ".")
+    message("         Check that the tab name in the Google Sheet exactly matches the",
+            " TIMEOFF_SHEETS / SHEET_CONFIGS entry in global.R (tabs get renamed).")
     return(setNames(lapply(STAFF, function(p) empty_df()), STAFF))
+  }
 
   # ── Locate Date column ────────────────────────────────────────────────────
   hdr      <- colnames(raw)
