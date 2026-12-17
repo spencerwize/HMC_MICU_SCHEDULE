@@ -914,14 +914,25 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
                             textDecoration = "bold"))
     }
     # ── Empty shifts in this pay period ───────────────────────────────────
-    # A fully staffed day is 3 day workers (APP1 + APP2 + APP 3) plus a night,
-    # so this counts every one of those four slots left unfilled across the pay
-    # period - the same standard the calendar's dotted borders use.
-    # LIVE: blank cells in the slot block D:G across this pay period's rows.
+    # MICU: a fully staffed day is 3 day workers (APP1 + APP2 + APP 3) plus a
+    # night, so every one of those four slots left unfilled counts - the same
+    # standard the calendar's dotted borders use.
+    # FC3 (pay periods with an FC3 roster): FC3 Day 1 and FC3 Night count too.
+    # FC3 Day 2 is optional and deliberately left out.
+    # LIVE: blank cells in D:G, plus H (FC3 Day 1) and J (FC3 Night).
     pp_days <- all_d[all_d >= PAY_PERIODS$start[i] & all_d <= PAY_PERIODS$end[i]]
     prow    <- unlist(sched_row_map[as.character(pp_days)])
+    r1 <- min(prow); r2 <- max(prow)
+    empty_fml <- sprintf('COUNTBLANK(Schedule!$D$%d:$G$%d)', r1, r2)
+    pp_fc3 <- !is.null(TEAMS) && length(TEAMS[[PAY_PERIODS$name[i]]]$FC3) > 0L
+    if (pp_fc3) {
+      fc3_d1 <- col_letter(FC3_COL_FIRST)      # H: FC3 Day 1
+      fc3_n  <- col_letter(FC3_COL_LAST)       # J: FC3 Night
+      empty_fml <- sprintf('%s+COUNTBLANK(Schedule!$%s$%d:$%s$%d)+COUNTBLANK(Schedule!$%s$%d:$%s$%d)',
+                           empty_fml, fc3_d1, r1, fc3_d1, r2, fc3_n, r1, fc3_n, r2)
+    }
     writeFormula(wb, "Summary",
-      x = sprintf('COUNTBLANK(Schedule!$D$%d:$G$%d)', min(prow), max(prow)),
+      x = empty_fml,
       startRow = srow, startCol = PP_EMPTY_COL)
     addStyle(wb, "Summary",
       mk(fg = C_GREEN, font_color = F_NAVY,
@@ -1052,9 +1063,11 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
   # FC3 is the second team. The solver fills H:J (FC3 Day 1, FC3 Day 2, FC3
   # Night) from that pay period's FC3 roster; they remain editable by hand. A
   # shift there counts exactly like any other shift for the person: it shows in
-  # their column, their pay-period total and their weekend count. The
-  # understaffed markers, Empty shifts column and Requested Changes stay on the
-  # MICU block (D:G); open FC3 slots are reported in Summary > Staffing & Rules.
+  # their column, their pay-period total and their weekend count. The Pay
+  # Period Detail "Empty shifts" column counts open FC3 Day 1 and FC3 Night
+  # slots alongside MICU's (FC3 Day 2 is optional and not counted). The
+  # understaffed markers and Requested Changes stay on the MICU block (D:G);
+  # open FC3 slots are also reported in Summary > Staffing & Rules.
   N_COLS <- N_HDR + N_STAFF + 1L
 
   # Row 1: group banner
