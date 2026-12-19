@@ -631,7 +631,8 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
   HLPR_COL_START <- SUM_COLS + 2L          # first hidden helper column (col 13 for 10 staff)
   # "n_roam" (APP 3 count) intentionally absent: team assignment is decided by
   # hand, so the counter carried no decision value on this sheet.
-  LIVE_KEYS      <- c("n_sched", "n_total", "n_night", "n_wknd", "n_pto", "n_bump")
+  LIVE_KEYS      <- c("n_sched", "n_total", "n_night", "n_wknd", "n_pto", "n_bump",
+                      "n_micu", "n_fc3")
 
   # `ncol` lets a section span past the staff columns (the Pay Period Detail
   # table carries one extra column for empty shifts).
@@ -693,6 +694,12 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
     }
     list(
       n_sched  = nrow(shifts) + length(nights),
+      n_micu   = sum(shifts$slot %in% MICU_SLOTS) +
+                 sum(vapply(as.list(nights), function(nd)
+                   identical(sched_obj$schedule[[as.character(nd)]]$Night, person), logical(1L))),
+      n_fc3    = sum(shifts$slot %in% FC3_SLOTS) +
+                 sum(vapply(as.list(nights), function(nd)
+                   identical(sched_obj$schedule[[as.character(nd)]]$FC3_Night, person), logical(1L))),
       n_day    = nrow(shifts),
       n_night  = length(nights),
       n_roam   = sum(shifts$slot == "Roaming"),
@@ -728,6 +735,9 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
 
   ovr_rows <- list(
     list("Scheduled Shifts",         "n_sched",  C_GRAY_LT, FALSE),
+    # Two-team schedules: the same total split by team (live).
+    if (has_fc3()) list("  MICU Shifts",   "n_micu", "#FFFFFF", FALSE),
+    if (has_fc3()) list("  FC3 Shifts",    "n_fc3",  "#F3F0F8", FALSE),
     list("Credited Days (CME/Conf)", "n_cred",   "#FFFFFF",  TRUE),
     list("Total incl. Credited",     "n_total",  C_GRAY_LT, FALSE),
     list("Night Shifts",             "n_night",  "#FFFFFF",  FALSE),
@@ -736,6 +746,8 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
     list("PTO Needed",                "n_pto",    "#FFFFFF",  FALSE),
     list("Shortfall (shift-days)",   "n_bump",   "#FFFFFF",  FALSE))
 
+  ovr_rows <- Filter(Negate(is.null), ovr_rows)
+  micu_srow <- fc3_srow <- NA_integer_
   for (ov in ovr_rows) {
     label <- ov[[1]]; key <- ov[[2]]; row_bg <- ov[[3]]; cred_flag <- ov[[4]]
     writeData(wb, "Summary", x = label,
@@ -745,6 +757,8 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
          halign = "left", border = "All", border_color = "#DDDDDD"),
       rows = srow, cols = 1)
     if (key == "n_bump") bump_srow <- srow
+    if (key == "n_micu") micu_srow <- srow
+    if (key == "n_fc3")  fc3_srow  <- srow
     for (ci in seq_along(STAFF)) {
       val   <- pstats[[STAFF[ci]]][[key]]
       cbg   <- row_bg; cfc <- F_NAVY; cbold <- FALSE
@@ -776,6 +790,10 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
                     MAX_SCHED_ROW, ppn_k, pc,
                     as.integer(targets[[STAFF[ci]]][[ppn_k]]$pto_auto))
           }, character(1L)), collapse = "+")
+        } else if (key == "n_micu") {
+          sprintf('COUNTIF(Schedule!$%1$s:$%1$s,"Day")+COUNTIF(Schedule!$%1$s:$%1$s,"Night")', pc)
+        } else if (key == "n_fc3") {
+          sprintf('COUNTIF(Schedule!$%1$s:$%1$s,"FC3")+COUNTIF(Schedule!$%1$s:$%1$s,"FC3 Night")', pc)
         } else if (key == "n_night") {
           sprintf('COUNTIF(Schedule!$%1$s:$%1$s,"Night")+COUNTIF(Schedule!$%1$s:$%1$s,"FC3 Night")', pc)
         } else if (key == "n_wknd") {
@@ -989,12 +1007,22 @@ build_excel <- function(sched_obj, time_off, targets, output_path) {
                "5-6→1, 7-8→2, 9-10→3, 11-12→4, 13→5, 14→6.",
                "Target = 6 - CME - PTO. PTO is a count only — not pinned to specific days.")))
 
+  # Schedule-wide shift totals by team (live: sums of the Overview rows).
+  if (!is.na(micu_srow) && !is.na(fc3_srow)) {
+    last_c <- col_letter(SUM_COLS)
+    tot <- function(r) structure(sprintf("SUM(B%d:%s%d)", r, last_c, r), class = "live_fml")
+    rules <- c(list(list("Total MICU Shifts", tot(micu_srow)),
+                    list("Total FC3 Shifts",  tot(fc3_srow))), rules)
+  }
   for (rl in rules) {
     mergeCells(wb, "Summary", cols = 2:SUM_COLS, rows = srow)
     writeData(wb, "Summary", x = rl[[1]],
       startRow = srow, startCol = 1, colNames = FALSE)
-    writeData(wb, "Summary", x = rl[[2]],
-      startRow = srow, startCol = 2, colNames = FALSE)
+    if (inherits(rl[[2]], "live_fml"))
+      writeFormula(wb, "Summary", x = unclass(rl[[2]]), startRow = srow, startCol = 2)
+    else
+      writeData(wb, "Summary", x = rl[[2]],
+        startRow = srow, startCol = 2, colNames = FALSE)
     addStyle(wb, "Summary",
       mk(fg = "#DBEDFF", bold = TRUE, font_color = F_NAVY,
          halign = "left", border = "All", border_color = "#DDDDDD", size = 9),

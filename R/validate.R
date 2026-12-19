@@ -195,6 +195,52 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
     }
   }
 
+  # ── Hand-off from the previous schedule ───────────────────────────────────
+  # The rules above only see this schedule. Re-check the ones that reach across
+  # the start date against the days worked just before it (prior_schedule):
+  # 2 rest days after a night before a day shift, 2 days after a day shift
+  # before a night, max 3 nights / 4 work days in a row, no Night-Empty-Night.
+  ps <- sched_obj$prior_schedule
+  if (!is.null(ps)) {
+    start <- as_date(dates[1])
+    for (person in STAFF) {
+      pd <- ps[[person]]
+      if (is.null(pd) || !nrow(pd)) next
+      pd$date <- as_date(pd$date)
+      p_n <- pd$date[tolower(pd$type) == "night"]
+      p_d <- pd$date[tolower(pd$type) != "night"]
+      s_n <- as_date(sched_obj$person_nights[[person]])
+      s_d <- as_date(sched_obj$person_shifts[[person]]$date)
+      first <- function(x) x[x <= start + 3L]
+      for (n in p_n) for (d in first(s_d)) if (d - n <= 2L)
+        errors <- c(errors, sprintf("%s: day shift on %s within 2 days of prior-schedule night %s",
+                                    person, as.character(d), as.character(as_date(n))))
+      for (d in p_d) for (n in first(s_n)) if (n - d <= 2L)
+        errors <- c(errors, sprintf("%s: night on %s within 2 days of prior-schedule day shift %s",
+                                    person, as.character(n), as.character(as_date(d))))
+      all_n <- sort(unique(c(as.integer(p_n), as.integer(s_n))))
+      run <- 1L
+      for (i in seq_along(all_n)[-1]) {
+        run <- if (all_n[i] == all_n[i - 1L] + 1L) run + 1L else 1L
+        if (run == 4L && any(all_n[(i - 3L):i] < as.integer(start)))
+          errors <- c(errors, sprintf("%s: 4+ nights in a row across the schedule start (ending %s)",
+                                      person, as.character(as_date(all_n[i]))))
+        if (all_n[i] - all_n[i - 1L] == 2L && all_n[i - 1L] < as.integer(start))
+          errors <- c(errors, sprintf("%s: nights on %s and %s with a gap day (across the start)",
+                                      person, as.character(as_date(all_n[i - 1L])),
+                                      as.character(as_date(all_n[i]))))
+      }
+      all_w <- sort(unique(c(as.integer(pd$date), as.integer(s_n), as.integer(s_d))))
+      run <- 1L
+      for (i in seq_along(all_w)[-1]) {
+        run <- if (all_w[i] == all_w[i - 1L] + 1L) run + 1L else 1L
+        if (run == 5L && any(all_w[(i - 4L):i] < as.integer(start)))
+          errors <- c(errors, sprintf("%s: 5+ work days in a row across the schedule start (ending %s)",
+                                      person, as.character(as_date(all_w[i]))))
+      }
+    }
+  }
+
   # ── C11b: no night stretch starting in consecutive PPs ───────────────────
   # This rule is dropped by the relaxation cascade when the per-person night
   # FLOOR cannot otherwise be met (C11b caps a person at one stretch start per

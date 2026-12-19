@@ -567,6 +567,17 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       !is.na(pp) && !is.null(TEAMS[[pp]]) && length(TEAMS[[pp]]$FC3) > 0L
     },
 
+    # ── The person's shifts on the days BEFORE the schedule ───────────────────
+    # Named vector date-string -> "Night" / "APP1" (any day shift), from
+    # prior_schedule. Fixed history: feasibility and run-length checks see it,
+    # but nothing ever moves it.
+    prior_vec = function(person) {
+      ps <- self$prior_schedule[[person]]
+      if (is.null(ps) || !nrow(ps)) return(character(0))
+      setNames(ifelse(tolower(ps$type) == "night", "Night", "APP1"),
+               as.character(as.Date(ps$date, origin = "1970-01-01")))
+    },
+
     # ── Full per-person hard-feasibility check ────────────────────────────────
     # `vec` is a named character vector  date-string -> slot, i.e. one person's
     # complete set of assignments. Re-checks by hand every per-person hard rule
@@ -590,6 +601,16 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         tm <- vapply(seq_along(dts), function(i) team_of(person, dts[i]), character(1L))
         if (any(is.na(tm) | tm != SLOT_TEAM[slts])) return(FALSE)
       }
+      # C5b (below) looks at THIS schedule's nights only; everything after it
+      # also sees the days worked just before the schedule started, so a swap
+      # cannot create a day->night switch or a 4th night across the boundary.
+      sched_nights <- sort(as.integer(dts[slts %in% NIGHT_SLOTS]))
+      pv <- private$prior_vec(person)
+      if (length(pv)) {
+        pv   <- pv[!(names(pv) %in% names(vec))]
+        dts  <- c(dts, as.Date(names(pv)))
+        slts <- c(slts, unname(pv))
+      }
       ints   <- sort(as.integer(dts))
       nights <- sort(as.integer(dts[slts %in% NIGHT_SLOTS]))
       days_  <- sort(as.integer(dts[slts %in% DAY_SLOTS]))
@@ -597,12 +618,12 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # into the next morning, so it collides with whatever that day is for.
       # Checked here as well as in the ILP, or the greedy pass could swap a night
       # onto such a day and produce a schedule the ILP would reject.
-      if (length(nights)) {
+      if (length(sched_nights)) {
         pdata <- self$time_off[[person]]
         if (!is.null(pdata) && nrow(pdata) > 0) {
           blocked_next <- pdata$date[pdata$type %in% BLOCKED_TYPES]
           if (length(blocked_next) &&
-              any((as.Date(nights, origin = "1970-01-01") + 1L) %in% blocked_next))
+              any((as.Date(sched_nights, origin = "1970-01-01") + 1L) %in% blocked_next))
             return(FALSE)
         }
       }
@@ -952,7 +973,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # constrained to equal 1 when work[p,d]=1 and both neighbours=0.
       # Continuous is safe: the C15b lower bounds are integer expressions of
       # work[], and the -8 objective weight pins iso to that (integral) bound.
-      nISO   <- if (aesthetic_on && nD >= 2L) nP * nD else 0L
+      # NOT gated on aesthetic_on: island (solo) shifts are penalised in stage 1,
+      # the production path, at ISLAND_PEN - above every fairness term.
+      nISO   <- if (nD >= 2L) nP * nD else 0L
       isoff  <- ws4off + nWS4
       isoidx <- function(p, d) isoff + (p - 1L) * nD + d
 
@@ -1115,7 +1138,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       if (nWS3 > 0L) obj[(ws3off + 1L):(ws3off + nWS3)] <- +3.0
       if (nWS4 > 0L) obj[(ws4off + 1L):(ws4off + nWS4)] <- +1.0
       # Isolated single (solo) shifts: greatly penalised, but allowed (not banned).
-      if (nISO > 0L) obj[(isoff + 1L):(isoff + nISO)]   <- -8.0
+      if (nISO > 0L) obj[(isoff + 1L):(isoff + nISO)]   <- -ISLAND_PEN
       # Soft-minimum penalties: penalise each unit a person falls below the
       # schedule-wide night/weekend floor.  Penalty > base assignment weight so
       # the solver strongly prefers reaching the minimum before going above it.
@@ -1326,17 +1349,27 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           had_day_pre1   <- pre1 %in% .ps_days[[pi]]
           had_day_pre2   <- pre2 %in% .ps_days[[pi]]
 
-          # C7/C7b boundary: Night on pre-day-1 → no Day slots on sched days 1 & 2
+          had_night_pre2 <- pre2 %in% .ps_nights[[pi]]
+          # C7/C7b boundary: Night on pre-day-1 → no Day slots on sched days 1 & 2;
+          # Night on pre-day-2 → no Day slots on sched day 1 (two rest days).
           if (had_night_pre1) {
             for (s in DAY_S) ub[xidx(pi, 1L, s)] <- 0
             if (nD >= 2L) for (s in DAY_S) ub[xidx(pi, 2L, s)] <- 0
           }
-          # C8 boundary: Day on pre-day-1 → no Night on sched day 1
-          if (had_day_pre1)
+          if (had_night_pre2)
+            for (s in DAY_S) ub[xidx(pi, 1L, s)] <- 0
+          # C8 boundary: Day on pre-day-1 → no Night on sched day 1.
+          # C8b boundary: Day on pre-day-2 → no Night on sched day 1, and Day on
+          # pre-day-1 → no Night on sched day 2. (A day shift on pre-day-2 is
+          # three days before sched day 2, which C8b allows.)
+          if (had_day_pre1 || had_day_pre2)
             ub[xidx(pi, 1L, S_NIGHT)] <- 0
-          # C8b boundary: Day on pre-day-1 OR pre-day-2 → no Night on sched day 2
-          if ((had_day_pre1 || had_day_pre2) && nD >= 2L)
+          if (had_day_pre1 && nD >= 2L)
             ub[xidx(pi, 2L, S_NIGHT)] <- 0
+          # C9b boundary: Night on pre-day-2, nothing on pre-day-1 → no Night on
+          # sched day 1 (Night-Empty-Night).
+          if (had_night_pre2 && !had_night_pre1)
+            ub[xidx(pi, 1L, S_NIGHT)] <- 0
           # C11b boundary: Night on pre-day-1 → ss[p,1] = 0 (person continues existing run)
           if (had_night_pre1)
             ub[ssidx(pi, 1L)] <- 0
@@ -2143,7 +2176,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # Run-length aesthetic score: decompose a person's consecutive worked-day
       # runs and score each run (mirrors the former ILP aesthetic objective):
       #   length 1 (solo) = -10 ; 2 = +3 ; 3 = +8 ; 4 = +5  (runs >4 barred by C10)
-      run_pts   <- c(-10, 3, 8, 5)
+      run_pts   <- c(-ISLAND_SWAP_PTS, 3, 8, 5)
       run_score <- function(vec) {
         if (length(vec) == 0L) return(0)
         ints <- sort(as.integer(as.Date(names(vec)))); n <- length(ints)
@@ -2198,7 +2231,16 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         if (length(st) < 2L) return(0)
         -GAP_SWAP_PTS * sum(diff(st) < NIGHT_GAP_WINDOW)
       }
-      total_score <- function(P, vec) run_score(vec) + green_score(P, vec) + gap_score(vec)
+      # Shifts worked just before the schedule count toward run length and night
+      # spacing (a day-1 shift next to a prior shift is not an island).
+      with_prior <- function(P, vec) {
+        pv <- private$prior_vec(P); pv <- pv[!(names(pv) %in% names(vec))]
+        c(vec, pv)
+      }
+      total_score <- function(P, vec) {
+        full <- with_prior(P, vec)
+        run_score(full) + green_score(P, vec) + gap_score(full)
+      }
 
       # ── Days this pass may not move a shift ONTO ─────────────────────────────
       # The green-only phase must never place anyone on a non-green day, so its

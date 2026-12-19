@@ -24,6 +24,7 @@ r_files <- c(
   "R/roles.R",
   "R/parse_time_off.R",
   "R/targets.R",
+  "R/prior_schedule.R",
   "R/scheduler_lp.R",
   "R/validate.R",
   "R/excel_output.R"
@@ -81,6 +82,16 @@ SHEET_CONFIGS <- list(
       PP7 = list(FC3  = c("Kristin","Hayden","Maureen","Todd","Katia","Kennedy"),
                  MICU = c("Katie","Caroline","Rose","Matt","Preet","Jamie",
                           "John","Mandie","Radha","Jen"))
+    ),
+    # Hand-off from the previous schedule (Oct26-Jan31): the last three days.
+    # Hayden, Preet, Caroline and Maureen are treated as working the day shifts
+    # on all three days (who worked which day was not specified, and listing
+    # them every day is the safe side for the day->night rules); Jamie worked
+    # the night all three. Used whenever run_pipeline() gets no `prior`.
+    prior = list(
+      "2027-01-29" = list(day = c("Hayden", "Preet", "Caroline", "Maureen"), night = "Jamie"),
+      "2027-01-30" = list(day = c("Hayden", "Preet", "Caroline", "Maureen"), night = "Jamie"),
+      "2027-01-31" = list(day = c("Hayden", "Preet", "Caroline", "Maureen"), night = "Jamie")
     ),
     holidays = list(),
     holiday_dates = as.Date(character()),
@@ -203,6 +214,9 @@ TIMEOFF_DEFAULT_SOURCE <- Sys.getenv("TIMEOFF_SOURCE",
 #                  first entry of TIMEOFF_SHEETS. Getting this wrong silently
 #                  schedules the wrong date window, so it is applied here rather
 #                  than left to the caller.
+#   `prior`      - days worked just before the schedule: a list by date
+#                  (list("2027-01-31" = list(day = c(...), night = "..."))) or
+#                  the previous schedule's Excel path. See R/prior_schedule.R.
 #   `time_limit` - solver budget in SECONDS per solve. This model does not
 #                  converge on real data, so the budget is effectively a quality
 #                  dial: measured on the Oct26-Jan31 sheet, 600s left 27 shifts
@@ -214,7 +228,9 @@ run_pipeline <- function(path          = TIMEOFF_DEFAULT_SOURCE,
                          verbose       = TRUE,
                          two_stage     = TRUE,
                          greedy_stage2 = TRUE,
-                         mode          = c("green", "fill", "single")) {
+                         mode          = c("green", "fill", "single"),
+                         prior         = NULL,
+                         prior_days    = 4L) {
   mode <- match.arg(mode)
 
   # ── Apply the sheet's schedule configuration ─────────────────────────────
@@ -239,7 +255,15 @@ run_pipeline <- function(path          = TIMEOFF_DEFAULT_SOURCE,
   if (verbose) green_supply_report(time_off, targets)
 
   if (verbose) message(sprintf("Solver budget: %g seconds per solve.", time_limit))
-  sched <- SchedulerLP$new(time_off, targets)
+  # Days worked just before this schedule (see R/prior_schedule.R). Without
+  # them the hand-off rules (day->night gap, max nights in a row, ...) cannot
+  # see across the boundary.
+  if (is.null(prior) && !is.null(cfg$prior)) prior <- cfg$prior
+  prior_schedule <- make_prior_schedule(prior, n_days = prior_days)
+  if (is.null(prior_schedule) && verbose)
+    message("NOTE: no prior schedule given - the hand-off from the previous ",
+            "schedule is NOT checked. Pass `prior =` to run_pipeline().")
+  sched <- SchedulerLP$new(time_off, targets, prior_schedule = prior_schedule)
   if (mode == "single") {
     if (verbose) message("Running ILP scheduler (single solve, green-preferring)...")
     sched$run(two_stage = two_stage, greedy_stage2 = greedy_stage2, phase = 2L,

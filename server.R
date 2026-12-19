@@ -53,6 +53,16 @@ server <- function(input, output, session) {
 
     make_id <- function(person, d)
       sprintf("prior_%s_%s", gsub("[^A-Za-z0-9]", "_", person), format(d, "%Y%m%d"))
+    # Pre-select the config's known hand-off (SHEET_CONFIGS$...$prior), if any.
+    pre <- tryCatch({
+      SCHEDULE_START <<- cfg$schedule_start
+      make_prior_schedule(cfg$prior)
+    }, error = function(e) NULL)
+    pre_val <- function(person, d) {
+      df <- pre[[person]]
+      if (is.null(df)) return("")
+      v <- df$type[df$date == d]; if (length(v)) v[1] else ""
+    }
 
     header_row <- tags$tr(
       tags$th(style = "min-width:90px;", ""),
@@ -65,7 +75,7 @@ server <- function(input, output, session) {
         tags$td(class = "p-1",
           selectInput(make_id(person, d), label = NULL, width = "75px",
             choices  = c("—" = "", "Day" = "day", "Night" = "night"),
-            selected = "")
+            selected = pre_val(person, d))
         )
       })
       tags$tr(

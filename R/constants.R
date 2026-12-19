@@ -206,6 +206,15 @@ C11B_MAX_STARTS  <- 2L
 N_BAND_TIERS     <- 3L
 NIGHT_GAP_WINDOW <- 14L
 NIGHT_GAP_PEN    <- 3.0
+# ── Island (solo) shifts ──────────────────────────────────────────────────────
+# A shift with no shift on either neighbouring day. Penalised in the main
+# (stage-1) solve - it used to be an aesthetic-only term the production path
+# never saw - at 15: above every fairness term (night spread 10, weekend 6,
+# total 4) and far below an open slot (100), so a slot is never left empty to
+# avoid an island, but fairness is traded away before an island is accepted.
+ISLAND_PEN       <- 15
+# Greedy pass value of an island on its run-length scale (3-run = +8).
+ISLAND_SWAP_PTS  <- 20
 # Greedy Stage-2 equivalent, on the run_pts scale (solo -10, 3-run +8).
 GAP_SWAP_PTS     <- 4
 
