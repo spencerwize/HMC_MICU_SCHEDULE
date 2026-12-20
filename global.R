@@ -221,7 +221,12 @@ TIMEOFF_DEFAULT_SOURCE <- Sys.getenv("TIMEOFF_SOURCE",
 #                  converge on real data, so the budget is effectively a quality
 #                  dial: measured on the Oct26-Jan31 sheet, 600s left 27 shifts
 #                  unfilled, 900s left 14, and 3600s left 7. Default
-#                  SOLVER_TIME_LIMIT (3600).
+#                  SOLVER_TIME_LIMIT (3600). Budgets over SOLVER_CHUNK_SECS
+#                  save checkpoints as they go and stop early once the
+#                  schedule stops improving (SOLVER_STALL_SECS); see constants.R.
+#   `resume`     - TRUE (or a folder) to start each phase from the checkpoint
+#                  an earlier, interrupted run saved there (CHECKPOINT_DIR by
+#                  default) instead of from scratch.
 run_pipeline <- function(path          = TIMEOFF_DEFAULT_SOURCE,
                          sheet         = NULL,
                          time_limit    = SOLVER_TIME_LIMIT,
@@ -230,7 +235,8 @@ run_pipeline <- function(path          = TIMEOFF_DEFAULT_SOURCE,
                          greedy_stage2 = TRUE,
                          mode          = c("green", "fill", "single"),
                          prior         = NULL,
-                         prior_days    = 4L) {
+                         prior_days    = 4L,
+                         resume        = FALSE) {
   mode <- match.arg(mode)
 
   # ── Apply the sheet's schedule configuration ─────────────────────────────
@@ -264,6 +270,9 @@ run_pipeline <- function(path          = TIMEOFF_DEFAULT_SOURCE,
     message("NOTE: no prior schedule given - the hand-off from the previous ",
             "schedule is NOT checked. Pass `prior =` to run_pipeline().")
   sched <- SchedulerLP$new(time_off, targets, prior_schedule = prior_schedule)
+  if (!isFALSE(resume) && !is.null(resume))
+    sched$resume_x <- checkpoint_starts(if (isTRUE(resume)) CHECKPOINT_DIR else resume,
+                                        verbose = verbose)
   if (mode == "single") {
     if (verbose) message("Running ILP scheduler (single solve, green-preferring)...")
     sched$run(two_stage = two_stage, greedy_stage2 = greedy_stage2, phase = 2L,
@@ -298,4 +307,53 @@ run_pipeline <- function(path          = TIMEOFF_DEFAULT_SOURCE,
     df         = sched$to_dataframe(),
     grid       = sched$to_person_grid(time_off, targets)
   )
+}
+
+# ── Checkpoints (saved by long solves; see SOLVER_CHUNK_SECS) ────────────────
+# Load a checkpoint saved by an interrupted or still-running run, so it can be
+# written to Excel from a fresh R session:
+#   source("global.R")
+#   ck <- load_checkpoint()            # checkpoints/latest.rds by default
+#   build_excel(ck$sched, ck$time_off, ck$targets, "MICU_FC3_Schedule.xlsx")
+# Restores the schedule settings (dates, pay periods, teams) the run used.
+load_checkpoint <- function(path = file.path(CHECKPOINT_DIR, "latest.rds")) {
+  if (dir.exists(path)) path <- file.path(path, "latest.rds")
+  if (!file.exists(path)) stop("No checkpoint at ", path, call. = FALSE)
+  ck <- readRDS(path)
+  for (g in names(ck$globals))
+    if (!is.null(ck$globals[[g]])) assign(g, ck$globals[[g]], envir = globalenv())
+  message(sprintf("Checkpoint from %s: phase %d, tier '%s', objective %.1f.",
+                  format(ck$saved_at, "%Y-%m-%d %H:%M"), ck$phase, ck$tier,
+                  ck$objective))
+  message("It is the raw solver schedule (before the final tidy-up pass), ",
+          "and it is not validated.")
+  invisible(ck)
+}
+
+# Starting points for run_pipeline(resume = ...): phase -> saved x vector, for
+# each phase<k>.rds in `dir` that matches the schedule now configured.
+checkpoint_starts <- function(dir = CHECKPOINT_DIR, verbose = TRUE) {
+  out <- list()
+  for (ph in 1:2) {
+    f <- file.path(dir, sprintf("phase%d.rds", ph))
+    if (!file.exists(f)) next
+    ck <- readRDS(f)
+    g  <- ck$globals
+    nD <- as.integer(SCHEDULE_END - SCHEDULE_START) + 1L
+    same <- identical(g$STAFF, STAFF) &&
+            identical(as.Date(g$SCHEDULE_START), as.Date(SCHEDULE_START)) &&
+            identical(as.Date(g$SCHEDULE_END), as.Date(SCHEDULE_END)) &&
+            length(ck$x) == length(STAFF) * nD * 4L
+    if (!same) {
+      if (verbose) message("Ignoring ", f, ": saved for a different schedule or staff list.")
+      next
+    }
+    out[[as.character(ph)]] <- ck$x
+    if (verbose)
+      message(sprintf("Resuming phase %d from %s (saved %s, objective %.1f).",
+                      ph, f, format(ck$saved_at, "%Y-%m-%d %H:%M"), ck$objective))
+  }
+  if (!length(out) && verbose)
+    message("No usable checkpoint in ", dir, " - starting from scratch.")
+  if (length(out)) out else NULL
 }

@@ -98,6 +98,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
     phase          = NULL,   # 1 = green-only (partial), 2 = filled. NULL until a run.
     pins_kept      = NULL,   # list(kept, total, mode) after run_fill()
     prior_schedule = NULL,  # person -> data.frame(date, type) for days before schedule start
+    resume_x       = NULL,  # phase ("1"/"2") -> saved x vector to start from (see load_checkpoint)
 
     # ── Constructor ───────────────────────────────────────────────────────────
     initialize = function(time_off, targets, prior_schedule = NULL) {
@@ -340,7 +341,11 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # full model cold-started was measured to stall at its first feasible
       # point on the two-team sheet.
       ws <- NULL
-      if (isTRUE(WARM_START)) {
+      resume <- self$resume_x[[as.character(phase)]]
+      if (!is.null(resume)) {
+        message("  Starting from the saved checkpoint (skipping the warm start).")
+        ws <- resume
+      } else if (isTRUE(WARM_START)) {
         tl <- if (is.null(time_limit)) SOLVER_TIME_LIMIT else time_limit
         ws <- private$warm_start(
           private$build_args(tiers[[1L]]),
@@ -357,9 +362,12 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
                            time_limit_override = time_limit, mip_start = ws)
 
         # Stage 1 (fairness) — or the full legacy model when two_stage = FALSE.
+        tag <- list(phase = phase,
+                    tier_used = list(index = ti, label = t$label, relaxed = t))
         r1 <- do.call(private$build_and_solve,
                       c(args, phase_args,
-                        list(stage = if (two_stage) 1L else 0L)))
+                        list(stage = if (two_stage) 1L else 0L,
+                             checkpoint_tag = tag)))
         if (is.null(r1)) next
 
         result <- r1
@@ -673,6 +681,124 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       TRUE
     },
 
+    # ── Chunked solve with checkpoints and a stall stop ───────────────────────
+    # Runs the model for up to `total_secs` as a series of chunks (see
+    # SOLVER_CHUNK_SECS), each seeded with the best schedule found so far.
+    # Calls on_improve(x, objective, bound) after every improving chunk, and
+    # stops once nothing better has turned up for SOLVER_STALL_SECS. A budget
+    # no longer than one chunk is a single ordinary solve.
+    solve_chunked = function(model, ctrl, mip_start, nX, lb, ub, total_secs,
+                             on_improve = NULL) {
+      base  <- SOLVER_CHUNK_SECS
+      if (is.null(base) || !is.finite(base) || base <= 0 || base >= total_secs)
+        base <- total_secs
+      multi <- base < total_secs
+      stall <- if (is.null(SOLVER_STALL_SECS)) Inf else SOLVER_STALL_SECS
+      tol   <- if (is.null(SOLVER_STALL_TOL)) 0 else SOLVER_STALL_TOL
+      t0    <- proc.time()[["elapsed"]]
+      now   <- function() proc.time()[["elapsed"]] - t0
+      hrs   <- function(s) if (s >= 3600) sprintf("%.1fh", s / 3600)
+                          else if (s >= 120) sprintf("%.0fm", s / 60)
+                          else sprintf("%.0fs", s)
+
+      best <- NULL; best_obj <- -Inf; bound <- Inf; last_imp <- 0
+      chunk <- base; start <- mip_start; status <- "Not run"; k <- 0L
+      if (multi)
+        message(sprintf(paste0("  Long solve: %s budget in chunks of %s; ",
+                               "stops after %s without improvement."),
+                        hrs(total_secs), hrs(base),
+                        if (is.finite(stall)) hrs(stall) else "never"))
+      repeat {
+        left <- total_secs - now()
+        if (left < 1) break
+        tl <- min(chunk, left)
+        # Don't run past the stall deadline once there is something to keep.
+        if (!is.null(best) && is.finite(stall))
+          tl <- min(tl, max(1, stall - (now() - last_imp)))
+        ctrl$time_limit <- tl
+        sw <- highs::highs_solver(model, control = ctrl)
+        if (!is.null(start)) {
+          ms <- pmin(pmax(as.double(start[seq_len(nX)]), lb[seq_len(nX)]),
+                     ub[seq_len(nX)])
+          highs:::solver_set_solution_vec(sw$solver, seq_len(nX) - 1L, ms)
+        }
+        sw$solve(); k <- k + 1L
+        status <- sw$status_message()
+        inf    <- sw$info()
+        if (is.numeric(inf$mip_dual_bound) && is.finite(inf$mip_dual_bound))
+          bound <- min(bound, inf$mip_dual_bound)
+        obj <- inf$objective_function_value
+        has <- isTRUE(as.character(inf$primal_solution_status) %in% c("Feasible", "2")) &&
+               is.numeric(obj) && is.finite(obj)
+        if (has && obj > best_obj + tol) {
+          best     <- sw$solution()$col_value
+          best_obj <- obj
+          last_imp <- now()
+          start    <- best
+          chunk    <- base
+          if (!is.null(on_improve)) on_improve(best, best_obj, bound)
+          improved <- TRUE
+        } else {
+          chunk    <- chunk * 2
+          improved <- FALSE
+        }
+        if (multi)
+          message(sprintf("    chunk %d done at %s: best %.1f (max %.1f)%s",
+                          k, hrs(now()), best_obj, bound,
+                          if (improved) "  - improved, checkpoint saved"
+                          else sprintf("  - no improvement for %s", hrs(now() - last_imp))))
+        if (!multi || status %in% c("Optimal", "Infeasible")) break
+        if (!is.null(best) && now() - last_imp >= stall - 1) {
+          message(sprintf("  Stopping: no improvement for %s (SOLVER_STALL_SECS).",
+                          hrs(now() - last_imp)))
+          break
+        }
+      }
+      # Single-chunk solves keep HiGHS's own result, including a fractional
+      # LP point when no integer solution was found (rejected by the caller).
+      if (!multi && is.null(best)) {
+        sl <- tryCatch(sw$solution()$col_value, error = function(e) NULL)
+        return(list(primal_solution = sl, status_message = status,
+                    objective_value = NA_real_, info = list(mip_dual_bound = bound)))
+      }
+      list(primal_solution = best, status_message = status,
+           objective_value = best_obj, info = list(mip_dual_bound = bound))
+    },
+
+    # ── Save a checkpoint: the schedule as it stands, ready for build_excel ────
+    # Writes <CHECKPOINT_DIR>/phase<k>.rds and latest.rds (each written to a
+    # temporary file first, so an interruption mid-write leaves the old one).
+    # The schedule is the raw solver result, without the final greedy tidy-up.
+    write_checkpoint = function(res, tag, objective, bound) {
+      dir.create(CHECKPOINT_DIR, showWarnings = FALSE, recursive = TRUE)
+      snap <- self$clone(deep = TRUE)
+      sp   <- snap$.__enclos_env__$private
+      sp$reset_state()
+      sp$populate_from_solution(res)
+      snap$phase     <- tag$phase
+      snap$tier_used <- tag$tier_used
+      globals <- c("STAFF", "SCHEDULE_START", "SCHEDULE_END", "PAY_PERIODS",
+                   "HOLIDAYS", "HOLIDAY_DATES", "HOLIDAY_NAMES", "TEAMS")
+      ck <- list(sched     = snap,
+                 time_off  = self$time_off,
+                 targets   = self$targets,
+                 phase     = tag$phase,
+                 tier      = tag$tier_used$label,
+                 objective = objective,
+                 bound     = bound,
+                 saved_at  = Sys.time(),
+                 x         = round(res$sol[seq_len(res$nX)]),
+                 globals   = mget(globals, envir = globalenv(),
+                                  ifnotfound = list(NULL)))
+      for (f in c(sprintf("phase%d.rds", tag$phase), "latest.rds")) {
+        path <- file.path(CHECKPOINT_DIR, f)
+        tmp  <- paste0(path, ".tmp")
+        saveRDS(ck, tmp)
+        file.rename(tmp, path)
+      }
+      invisible(TRUE)
+    },
+
     # ── Rolling-horizon warm start ─────────────────────────────────────────────
     # Solves PP1, then PP1–2 with PP1 frozen, and so on. Returns a length-nX 0/1
     # vector (the concatenated schedule) or NULL if any window fails even
@@ -836,7 +962,10 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # mip_start: length-nX 0/1 vector handed to HiGHS as a starting incumbent.
       horizon          = NULL,
       freeze_x         = NULL,
-      mip_start        = NULL
+      mip_start        = NULL,
+      # checkpoint_tag: list(phase, tier_used) - save a checkpoint whenever
+      #            this solve improves (NULL = no checkpoints).
+      checkpoint_tag   = NULL
     ) {
 
       dates_vec <- as.Date(self$dates, origin = "1970-01-01")
@@ -1968,28 +2097,26 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
                     # symmetry detection prunes large swaths of the search tree.
                     mip_detect_symmetry  = "on")
 
-      if (is.null(mip_start)) {
-        result <- highs::highs_solve(L = obj, lower = lb, upper = ub, A = A,
-                                     lhs = con_lhs, rhs = con_rhs, types = types,
-                                     maximum = TRUE, control = ctrl)
-      } else {
-        # Warm start: same model through the solver object, seeded with a full
-        # x assignment. HiGHS completes the continuous columns itself and starts
-        # branch-and-bound from that incumbent (ignored if it is infeasible).
-        model <- highs::highs_model(L = obj, lower = lb, upper = ub, A = A,
-                                    lhs = con_lhs, rhs = con_rhs, types = types,
-                                    maximum = TRUE)
-        sw <- highs::highs_solver(model, control = ctrl)
-        ms <- pmin(pmax(as.double(mip_start[seq_len(nX)]), lb[seq_len(nX)]), ub[seq_len(nX)])
-        highs:::solver_set_solution_vec(sw$solver, seq_len(nX) - 1L, ms)
-        sw$solve()
-        inf <- sw$info()
-        sl  <- sw$solution()
-        result <- list(primal_solution = sl$col_value,
-                       status_message  = sw$status_message(),
-                       objective_value = inf$objective_function_value,
-                       info            = inf)
+      model <- highs::highs_model(L = obj, lower = lb, upper = ub, A = A,
+                                  lhs = con_lhs, rhs = con_rhs, types = types,
+                                  maximum = TRUE)
+      # Checkpoint writer for full solves (run() passes checkpoint_tag; the
+      # warm-start windows and count_solutions() do not).
+      on_improve <- NULL
+      if (!is.null(checkpoint_tag) && !is.null(CHECKPOINT_DIR)) {
+        on_improve <- function(x, objective, bound) {
+          res <- list(sol = x, nP = nP, nD = nD, nS = nS, nX = nX, xidx = xidx,
+                      dates_vec = dates_vec, team_mat = team_mat)
+          tryCatch(private$write_checkpoint(res, checkpoint_tag, objective, bound),
+                   error = function(e)
+                     message("  (checkpoint not saved: ", conditionMessage(e), ")"))
+        }
       }
+      result <- private$solve_chunked(
+        model, ctrl, mip_start, nX, lb, ub,
+        total_secs = if (!is.null(time_limit_override)) time_limit_override
+                     else SOLVER_TIME_LIMIT,
+        on_improve = on_improve)
 
       sol <- result$primal_solution
       if (is.null(sol)) {

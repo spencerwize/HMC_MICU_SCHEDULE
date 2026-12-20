@@ -126,6 +126,23 @@ FLEX_TARGETS <- list(
 # when the limit is hit. Incumbent quality typically plateaus well within an
 # hour; raise this only if validation shows the solution is still improving.
 SOLVER_TIME_LIMIT <- 60*60
+
+# ── Long runs: chunks, checkpoints and the stall stop ────────────────────────
+# A solve longer than SOLVER_CHUNK_SECS runs as a series of chunks, each
+# restarted from the best schedule so far. After every chunk that improves the
+# schedule, a checkpoint is saved to CHECKPOINT_DIR (see load_checkpoint() in
+# global.R), so a crash or a stopped machine loses at most one chunk of work.
+# A chunk that finds nothing better doubles the next chunk's length, so the
+# solver still gets long uninterrupted stretches when it is close to a proof.
+# NB: a restart keeps the best schedule but not the search tree, so the
+# reported "max" bound can loosen between chunks; it does not affect quality.
+SOLVER_CHUNK_SECS <- 60*60
+# Stop a solve once its best schedule has not improved by more than
+# SOLVER_STALL_TOL for this long. Inf = never stop early (use the full limit).
+SOLVER_STALL_SECS <- 6*60*60
+SOLVER_STALL_TOL  <- 0.01
+# Folder for checkpoints (relative to the working directory). NULL = none.
+CHECKPOINT_DIR <- "checkpoints"
 # Stop early when best integer solution is within this fraction of the LP bound.
 # The LP relaxation is inherently ~8-9% above the integer optimum for this problem
 # (fractional person-days + night-spread auxiliaries all relax to 1.0), so a gap
