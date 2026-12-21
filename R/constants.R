@@ -218,18 +218,31 @@ FC3_DAY2_FILL_WEIGHT   <- 1.5   # optional second FC3 day, priced like Roaming
 # Soft: each extra stretch start inside any NIGHT_GAP_WINDOW-day window costs
 # NIGHT_GAP_PEN, so stretches are spread out as far as the schedule allows.
 C11B_MAX_STARTS  <- 2L
-# Hard: one person's night stretches must START at least this many days apart
-# (no "2 nights, 4 days off, 2 nights"). With 14, a second stretch can start no
-# earlier than the same weekday two weeks later. Counts stretches from the
-# previous schedule. Dropped only at the nuclear tiers, together with C11b.
-# Costs FC3 coverage: a 4-person FC3 team cannot cover all 14 nights of a pay
-# period with one stretch (max 3 nights) each, so a few FC3 nights stay blank.
-NIGHT_MIN_START_GAP <- 14L
+# Soft spacing between one person's night stretches (by start date), counting
+# stretches from the previous schedule. Not a hard rule: a stretch starting
+# within NIGHT_CLOSE_WINDOW days of the last one ("2 nights, 4 days off, 2
+# nights") costs NIGHT_CLOSE_PEN - near an empty required shift (100), so it
+# happens only when the alternative is a hole. Within NIGHT_GAP_WINDOW days it
+# costs NIGHT_GAP_PEN (both apply to a very close pair).
+NIGHT_CLOSE_WINDOW <- 8L
+NIGHT_CLOSE_PEN    <- 40
 # The first N_BAND_TIERS relaxation tiers only loosen the night band; later
 # tiers ("nuclear") drop real rules. Hard fill-phase pins stop at the band.
 N_BAND_TIERS     <- 3L
-NIGHT_GAP_WINDOW <- 21L   # soft: beyond the hard 14-day gap, prefer 3 weeks
-NIGHT_GAP_PEN    <- 3.0
+NIGHT_GAP_WINDOW <- 14L
+NIGHT_GAP_PEN    <- 10.0
+# Night stretch length: each 3-night stretch earns NIGHT3_BONUS, so nights come
+# as 3s rather than 2s (fewer, longer stretches also space out better).
+NIGHT3_BONUS     <- 6.0
+# Fill toward each person's pay-period target in the GREEN-ONLY phase (green
+# days only): each shift a person falls short costs TARGET_SHORT_PEN. Kept
+# below ISLAND_PEN, so a shift is not added just to make an island.
+TARGET_SHORT_PEN <- 12.0
+# Fairness (full-roster staff): beyond these max-min spreads, every extra shift
+# of spread costs FAIR_EXCESS_PEN, on top of the mild per-unit spread terms.
+NIGHT_SPREAD_OK  <- 3L
+WKND_SPREAD_OK   <- 2L
+FAIR_EXCESS_PEN  <- 30
 # ── Island (solo) shifts ──────────────────────────────────────────────────────
 # A shift with no shift on either neighbouring day. Penalised in the main
 # (stage-1) solve - it used to be an aesthetic-only term the production path
@@ -241,6 +254,7 @@ ISLAND_PEN       <- 15
 ISLAND_SWAP_PTS  <- 20
 # Greedy Stage-2 equivalent, on the run_pts scale (solo -10, 3-run +8).
 GAP_SWAP_PTS     <- 4
+CLOSE_SWAP_PTS   <- 20   # greedy: night stretches within NIGHT_CLOSE_WINDOW
 
 # ── Green-first scheduling weights ────────────────────────────────────────────
 # GREEN-ONLY PHASE. APP1/APP2 relax from hard equalities to soft coverage, so an

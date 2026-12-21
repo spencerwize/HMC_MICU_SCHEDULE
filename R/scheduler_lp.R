@@ -677,9 +677,6 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
               any(cnt[-1L] + cnt[-length(cnt)] > C11B_MAX_STARTS)) return(FALSE)
           if (length(cnt) == 1L && cnt[1L] > C11B_MAX_STARTS) return(FALSE)
         }
-        # Minimum gap between stretch starts (prior nights included in `nights`).
-        if (length(starts) >= 2L &&
-            any(diff(sort(starts)) < NIGHT_MIN_START_GAP)) return(FALSE)
       }
       TRUE
     },
@@ -1087,7 +1084,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # Gated here at definition (NOT later) so every downstream offset and nV
       # recompute correctly — offsets are interleaved with the counts below.
       aesthetic_on <- (stage != 1L)
-      nNS3  <- if (aesthetic_on && nD >= 3L) nP * (nD - 2L) else 0L
+      # n3 (3-night stretch bonus) is live in every stage - it is the night-length
+      # preference, not just an aesthetic.
+      nNS3  <- if (nD >= 3L) nP * (nD - 2L) else 0L
       nNS4  <- if (aesthetic_on && nD >= 4L) nP * (nD - 3L) else 0L
       nWS3  <- if (aesthetic_on && nD >= 3L) nP * (nD - 2L) else 0L
       nWS4  <- if (aesthetic_on && nD >= 4L) nP * (nD - 3L) else 0L
@@ -1175,18 +1174,39 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       unfoff <- uffoff + nUFF
       unfidx <- function(d) unfoff + d
 
-      # Night-gap excess: gap[p,k] >= Σ_{d in window k} ss[p,d] - 1 for every
-      # NIGHT_GAP_WINDOW-day window. Penalised, so stretch starts spread out.
+      # Night-stretch spacing (soft). For each window spec (W days, penalty):
+      #   gap[p,k] >= Σ_{d in window k} ss[p,d] - 1  for every W-day window, plus
+      #   one hand-off var per person: a stretch started before the schedule
+      #   makes every new start inside its first W days an excess.
       # Live in stage 1 (the production path).
-      GW     <- NIGHT_GAP_WINDOW
-      nGWin  <- if (nD >= GW) nD - GW + 1L else 0L
-      nGAP   <- nP * nGWin
+      gap_specs <- list(list(W = NIGHT_CLOSE_WINDOW, pen = NIGHT_CLOSE_PEN),
+                        list(W = NIGHT_GAP_WINDOW,   pen = NIGHT_GAP_PEN))
       gapoff <- unfoff + nUNF
-      gapidx <- function(p, k) gapoff + (p - 1L) * nGWin + k
+      nGAP <- 0L
+      for (gi in seq_along(gap_specs)) {
+        W <- gap_specs[[gi]]$W
+        gap_specs[[gi]]$nWin <- if (nD >= W) nD - W + 1L else 0L
+        gap_specs[[gi]]$off  <- gapoff + nGAP
+        nGAP <- nGAP + nP * (gap_specs[[gi]]$nWin + 1L)
+      }
+      # window k of spec gi for person p; k = 0 is the hand-off var
+      gapidx <- function(gi, p, k) {
+        g <- gap_specs[[gi]]
+        g$off + (p - 1L) * (g$nWin + 1L) + k + 1L
+      }
+
+      # Shortfall below the pay-period target (green-only phase): tsh[p,pp].
+      nPPv   <- nrow(PAY_PERIODS)
+      nTSH   <- if (green_only) nP * nPPv else 0L
+      tshoff <- gapoff + nGAP
+      tshidx <- function(p, k) tshoff + (p - 1L) * nPPv + k
+      # Fairness excess over the allowed spread: nights, weekends.
+      nFEX   <- 2L
+      fexoff <- tshoff + nTSH
 
       nV <- nX + nF + nW + nNS3 + nNS4 + nWS3 + nWS4 + nISO +
             nNSSHORT + nWSSHORT + nSS + nUNS + nUF1 + nUF2 + nWSP +
-            nUFF + nUNF + nGAP
+            nUFF + nUNF + nGAP + nTSH + nFEX
 
       # Variable bounds and types (x is the only integer block)
       lb    <- numeric(nV)
@@ -1197,7 +1217,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
                  rep(as.double(MIN_WKND_SOFT_TOTAL),   nWSSHORT),
                  rep(1, nSS), rep(1, nUNS), rep(1, nUF1), rep(1, nUF2),
                  rep(1, nWSP), rep(1, nUFF), rep(1, nUNF),
-                 rep(as.double(GW), nGAP))
+                 rep(as.double(nD), nGAP), rep(as.double(nD), nTSH),
+                 rep(as.double(nD), nFEX))
       types <- c(rep("I", nX), rep("C", nV - nX))
       stopifnot(length(ub) == nV, length(lb) == nV, length(types) == nV)
 
@@ -1265,7 +1286,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # favour 4 and 2, greatly penalise solo (length-1) shifts.
       #   Work days: 3=+3.0, 4=+1.0, 2=0 (neutral), 1=-8.0
       #   Nights:    3=+3.0, 2=0, 4=-5.0 (4-night run infeasible via C9; dead weight)
-      if (nNS3 > 0L) obj[(ns3off + 1L):(ns3off + nNS3)] <- +3.0
+      if (nNS3 > 0L) obj[(ns3off + 1L):(ns3off + nNS3)] <- NIGHT3_BONUS
       if (nNS4 > 0L) obj[(ns4off + 1L):(ns4off + nNS4)] <- -5.0
       if (nWS3 > 0L) obj[(ws3off + 1L):(ws3off + nWS3)] <- +3.0
       if (nWS4 > 0L) obj[(ws4off + 1L):(ws4off + nWS4)] <- +1.0
@@ -1293,7 +1314,13 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           }
         }
       }
-      if (nGAP > 0L) obj[(gapoff + 1L):(gapoff + nGAP)] <- -NIGHT_GAP_PEN
+      for (gi in seq_along(gap_specs)) {
+        g <- gap_specs[[gi]]
+        n <- nP * (g$nWin + 1L)
+        if (n > 0L) obj[(g$off + 1L):(g$off + n)] <- -g$pen
+      }
+      if (nTSH > 0L) obj[(tshoff + 1L):(tshoff + nTSH)] <- -TARGET_SHORT_PEN
+      obj[fexoff + 1:2] <- -FAIR_EXCESS_PEN
       # Green-only phase: same treatment for the two day slots, which are hard
       # equalities in the fill phase but must be allowed to go unfilled here.
       # Both penalties sit far above every fairness coefficient (max 5), so the
@@ -1756,39 +1783,44 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             add_con(cols, rep(1L, length(cols)), "<=", C11B_MAX_STARTS)
           }
         }
-        # Minimum start-to-start gap: at most one stretch start in any
-        # NIGHT_MIN_START_GAP-day window.
-        MG <- NIGHT_MIN_START_GAP
-        if (!is.null(MG) && MG > 1L) {
-          for (pi in seq_len(nP)) {
-            if (nD >= MG) {
-              for (k in seq_len(nD - MG + 1L))
-                add_con(ssidx(pi, k + 0:(MG - 1L)), rep(1, MG), "<=", 1)
-            } else {
-              add_con(ssidx(pi, seq_len(nD)), rep(1, nD), "<=", 1)
-            }
-            # Hand-off: a stretch that started before the schedule blocks new
-            # starts until MG days after it began. (The earliest prior night
-            # known is treated as a start - the conservative reading.)
-            pv <- private$prior_vec(STAFF[pi])
-            pn <- sort(as.Date(names(pv)[pv == "Night"]))
-            if (length(pn)) {
-              p_starts <- pn[!((pn - 1L) %in% pn)]
-              last <- max(p_starts)
-              blocked <- which(dates_vec < last + MG)
-              # A run continuing from pre-day-1 is the same stretch, already
-              # ss = 0 on day 1; only NEW starts are blocked.
-              if (length(blocked)) ub[ssidx(pi, blocked)] <- 0
-            }
+      }
+      # Soft spacing: excess stretch starts per window, and the hand-off from
+      # night stretches that started before the schedule.
+      prior_start <- lapply(seq_len(nP), function(pi) {
+        pv <- private$prior_vec(STAFF[pi])
+        pn <- sort(as.Date(names(pv)[pv == "Night"]))
+        if (!length(pn)) return(NULL)
+        max(pn[!((pn - 1L) %in% pn)])
+      })
+      for (gi in seq_along(gap_specs)) {
+        g <- gap_specs[[gi]]; W <- g$W
+        for (pi in seq_len(nP)) {
+          for (k in seq_len(g$nWin))
+            add_con(c(ssidx(pi, k + 0:(W - 1L)), gapidx(gi, pi, k)),
+                    c(rep(1, W), -1), "<=", 1)
+          ps0 <- prior_start[[pi]]
+          if (!is.null(ps0)) {
+            ds <- which(dates_vec < ps0 + W)
+            if (length(ds))
+              add_con(c(ssidx(pi, ds), gapidx(gi, pi, 0L)),
+                      c(rep(1, length(ds)), -1), "<=", 0)
           }
         }
       }
-      # Soft: gap[p,k] ≥ Σ_{d=k}^{k+GW-1} ss[p,d] − 1  (excess starts in a window).
-      if (nGAP > 0L) {
+
+      # ── C_tsh: shortfall below each pay-period target (green-only phase) ──────
+      # Σ x over the PP + tsh[p,pp] >= target. Fills green days toward target.
+      if (nTSH > 0L) {
         for (pi in seq_len(nP)) {
-          for (k in seq_len(nGWin)) {
-            add_con(c(ssidx(pi, k + 0:(GW - 1L)), gapidx(pi, k)),
-                    c(rep(1, GW), -1), "<=", 1)
+          person <- STAFF[pi]
+          for (ppi in seq_len(nPPv)) {
+            pp_name <- PAY_PERIODS$name[ppi]
+            di_pp <- which(dates_vec >= PAY_PERIODS$start[ppi] &
+                           dates_vec <= PAY_PERIODS$end[ppi])
+            tgt <- max(0L, self$targets[[person]][[pp_name]]$sched_target - pp_cap_reduction)
+            if (!length(di_pp) || tgt <= 0L || max(di_pp) > H) next
+            cols <- x_slots(pi, di_pp)
+            add_con(c(cols, tshidx(pi, ppi)), rep(1, length(cols) + 1L), ">=", tgt)
           }
         }
       }
@@ -1894,6 +1926,13 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             add_con(c(wknd_cols, I_MIN_WKND), c(rep(1, length(wknd_cols)), -1L), ">=", 0)
           }
         }
+        # Excess spread beyond the allowed band, priced at FAIR_EXCESS_PEN:
+        #   max - min - fex <= allowed
+        if (any(full_roster)) {
+          add_con(c(I_MAX_NIGHTS, I_MIN_NIGHTS, fexoff + 1L), c(1, -1, -1), "<=", NIGHT_SPREAD_OK)
+          if (length(fri_di) + length(satsun_di) > 0)
+            add_con(c(I_MAX_WKND, I_MIN_WKND, fexoff + 2L), c(1, -1, -1), "<=", WKND_SPREAD_OK)
+        }
       }
 
       # ── C_fix: Stage-2 fairness pin ─────────────────────────────────────────
@@ -1950,9 +1989,10 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       if (nNS3 > 0L) {
         for (pi in seq_len(nP)) {
           for (di in seq_len(nD - 2L)) {
-            add_con(c(xidx(pi, di, S_NIGHT), xidx(pi, di + 1L, S_NIGHT),
-                      xidx(pi, di + 2L, S_NIGHT), n3idx(pi, di)),
-                    c(1, 1, 1, -1), "<=", 2)
+            # A BONUS variable must be capped by what it rewards, or the
+            # solver sets it to 1 for free: n3 <= each of the three nights.
+            for (k in 0:2)
+              add_con(c(n3idx(pi, di), xidx(pi, di + k, S_NIGHT)), c(1, -1), "<=", 0)
           }
         }
       }
@@ -1976,6 +2016,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             add_con(c(widx(pi, di), widx(pi, di + 1L), widx(pi, di + 2L),
                       w3idx(pi, di)),
                     c(1, 1, 1, -1), "<=", 2)
+            for (k in 0:2)
+              add_con(c(w3idx(pi, di), widx(pi, di + k)), c(1, -1), "<=", 0)
           }
         }
       }
@@ -1987,6 +2029,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             add_con(c(widx(pi, di), widx(pi, di + 1L), widx(pi, di + 2L),
                       widx(pi, di + 3L), w4idx(pi, di)),
                     c(1, 1, 1, 1, -1), "<=", 3)
+            for (k in 0:3)
+              add_con(c(w4idx(pi, di), widx(pi, di + k)), c(1, -1), "<=", 0)
           }
         }
       }
@@ -2385,7 +2429,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         if (length(nts) < 2L) return(0)
         st <- nts[!((nts - 1L) %in% nts)]
         if (length(st) < 2L) return(0)
-        -GAP_SWAP_PTS * sum(diff(st) < NIGHT_GAP_WINDOW)
+        -GAP_SWAP_PTS * sum(diff(st) < NIGHT_GAP_WINDOW) -
+          CLOSE_SWAP_PTS * sum(diff(st) < NIGHT_CLOSE_WINDOW)
       }
       # Shifts worked just before the schedule count toward run length and night
       # spacing (a day-1 shift next to a prior shift is not an island).

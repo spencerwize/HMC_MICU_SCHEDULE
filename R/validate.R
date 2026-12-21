@@ -281,10 +281,10 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
     all_s <- all_n[!((all_n - 1L) %in% all_n)]
     if (length(all_s) >= 2L) {
       d <- diff(as.integer(all_s))
-      for (i in which(d < NIGHT_MIN_START_GAP))
-        add_c11b_finding(sprintf(
-          "%s: night stretches start %s and %s, only %d days apart (min %d)",
-          person, format(all_s[i]), format(all_s[i + 1L]), d[i], NIGHT_MIN_START_GAP))
+      for (i in which(d < NIGHT_CLOSE_WINDOW))
+        warnings <- c(warnings, sprintf(
+          "%s: night stretches start %s and %s, only %d days apart",
+          person, format(all_s[i]), format(all_s[i + 1L]), d[i]))
     }
   }
 
