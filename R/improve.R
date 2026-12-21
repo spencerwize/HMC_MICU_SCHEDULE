@@ -70,8 +70,8 @@ schedule_metrics <- function(df) {
          night_1s       = sum(per[, "n1"]),
          night_2s       = sum(per[, "n2"]),
          night_3s       = sum(per[, "n3"]),
-         nights_lt8_apart  = sum(per[, "close8"]),
-         nights_lt14_apart = sum(per[, "close14"]),
+         night_starts_lt_close = sum(per[, "close8"]),   # < NIGHT_CLOSE_WINDOW days apart
+         night_starts_lt_gap   = sum(per[, "close14"]),  # < NIGHT_GAP_WINDOW days apart
          night_spread   = rng("nights"),
          weekend_spread = rng("weekend"),
          total_spread   = rng("total")))

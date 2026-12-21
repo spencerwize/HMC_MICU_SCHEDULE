@@ -223,14 +223,18 @@ C11B_MAX_STARTS  <- 2L
 # within NIGHT_CLOSE_WINDOW days of the last one ("2 nights, 4 days off, 2
 # nights") costs NIGHT_CLOSE_PEN - near an empty required shift (100), so it
 # happens only when the alternative is a hole. Within NIGHT_GAP_WINDOW days it
-# costs NIGHT_GAP_PEN (both apply to a very close pair).
-NIGHT_CLOSE_WINDOW <- 8L
-NIGHT_CLOSE_PEN    <- 40
+# costs NIGHT_GAP_PEN, and within NIGHT_FAR_WINDOW days NIGHT_FAR_PEN. The
+# tiers STACK: a very close pair pays 65 + 25 + 6 = 96, kept just under an
+# empty required shift (100) so a night is never left blank to avoid one.
+NIGHT_CLOSE_WINDOW <- 10L
+NIGHT_CLOSE_PEN    <- 65
+NIGHT_FAR_WINDOW   <- 21L
+NIGHT_FAR_PEN      <- 6
 # The first N_BAND_TIERS relaxation tiers only loosen the night band; later
 # tiers ("nuclear") drop real rules. Hard fill-phase pins stop at the band.
 N_BAND_TIERS     <- 3L
-NIGHT_GAP_WINDOW <- 14L
-NIGHT_GAP_PEN    <- 10.0
+NIGHT_GAP_WINDOW <- 18L
+NIGHT_GAP_PEN    <- 25.0
 # Night stretch length: each 3-night stretch earns NIGHT3_BONUS, so nights come
 # as 3s rather than 2s (fewer, longer stretches also space out better).
 NIGHT3_BONUS     <- 6.0
@@ -253,8 +257,8 @@ ISLAND_PEN       <- 15
 # Greedy pass value of an island on its run-length scale (3-run = +8).
 ISLAND_SWAP_PTS  <- 20
 # Greedy Stage-2 equivalent, on the run_pts scale (solo -10, 3-run +8).
-GAP_SWAP_PTS     <- 4
-CLOSE_SWAP_PTS   <- 20   # greedy: night stretches within NIGHT_CLOSE_WINDOW
+GAP_SWAP_PTS     <- 10
+CLOSE_SWAP_PTS   <- 40   # greedy: night stretches within NIGHT_CLOSE_WINDOW
 
 # ── Green-first scheduling weights ────────────────────────────────────────────
 # GREEN-ONLY PHASE. APP1/APP2 relax from hard equalities to soft coverage, so an

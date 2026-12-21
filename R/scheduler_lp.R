@@ -1204,7 +1204,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       #   makes every new start inside its first W days an excess.
       # Live in stage 1 (the production path).
       gap_specs <- list(list(W = NIGHT_CLOSE_WINDOW, pen = NIGHT_CLOSE_PEN),
-                        list(W = NIGHT_GAP_WINDOW,   pen = NIGHT_GAP_PEN))
+                        list(W = NIGHT_GAP_WINDOW,   pen = NIGHT_GAP_PEN),
+                        list(W = NIGHT_FAR_WINDOW,   pen = NIGHT_FAR_PEN))
       gapoff <- unfoff + nUNF
       nGAP <- 0L
       for (gi in seq_along(gap_specs)) {
@@ -2453,7 +2454,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         if (length(nts) < 2L) return(0)
         st <- nts[!((nts - 1L) %in% nts)]
         if (length(st) < 2L) return(0)
-        -GAP_SWAP_PTS * sum(diff(st) < NIGHT_GAP_WINDOW) -
+        -2 * sum(diff(st) < NIGHT_FAR_WINDOW) -
+          GAP_SWAP_PTS * sum(diff(st) < NIGHT_GAP_WINDOW) -
           CLOSE_SWAP_PTS * sum(diff(st) < NIGHT_CLOSE_WINDOW)
       }
       # Shifts worked just before the schedule count toward run length and night
