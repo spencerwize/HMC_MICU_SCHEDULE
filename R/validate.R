@@ -273,6 +273,19 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
           person, n_starts, pp_k, pp_k1, C11B_MAX_STARTS))
       }
     }
+    # Minimum start-to-start gap, counting stretches from the previous schedule.
+    pn <- sched_obj$prior_schedule[[person]]
+    pn <- if (is.null(pn) || !nrow(pn)) as.Date(character(0))
+          else as_date(pn$date[tolower(pn$type) == "night"])
+    all_n <- sort(unique(c(pn, as_date(nights))))
+    all_s <- all_n[!((all_n - 1L) %in% all_n)]
+    if (length(all_s) >= 2L) {
+      d <- diff(as.integer(all_s))
+      for (i in which(d < NIGHT_MIN_START_GAP))
+        add_c11b_finding(sprintf(
+          "%s: night stretches start %s and %s, only %d days apart (min %d)",
+          person, format(all_s[i]), format(all_s[i + 1L]), d[i], NIGHT_MIN_START_GAP))
+    }
   }
 
   # ── C11d: per-person night band ───────────────────────────────────────────

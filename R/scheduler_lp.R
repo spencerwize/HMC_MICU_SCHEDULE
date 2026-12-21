@@ -677,6 +677,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
               any(cnt[-1L] + cnt[-length(cnt)] > C11B_MAX_STARTS)) return(FALSE)
           if (length(cnt) == 1L && cnt[1L] > C11B_MAX_STARTS) return(FALSE)
         }
+        # Minimum gap between stretch starts (prior nights included in `nights`).
+        if (length(starts) >= 2L &&
+            any(diff(sort(starts)) < NIGHT_MIN_START_GAP)) return(FALSE)
       }
       TRUE
     },
@@ -1751,6 +1754,32 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             dk1_idx <- which(dates_vec >= PAY_PERIODS$start[k+1L] & dates_vec <= PAY_PERIODS$end[k+1L])
             cols    <- ssidx(pi, c(dk_idx, dk1_idx))
             add_con(cols, rep(1L, length(cols)), "<=", C11B_MAX_STARTS)
+          }
+        }
+        # Minimum start-to-start gap: at most one stretch start in any
+        # NIGHT_MIN_START_GAP-day window.
+        MG <- NIGHT_MIN_START_GAP
+        if (!is.null(MG) && MG > 1L) {
+          for (pi in seq_len(nP)) {
+            if (nD >= MG) {
+              for (k in seq_len(nD - MG + 1L))
+                add_con(ssidx(pi, k + 0:(MG - 1L)), rep(1, MG), "<=", 1)
+            } else {
+              add_con(ssidx(pi, seq_len(nD)), rep(1, nD), "<=", 1)
+            }
+            # Hand-off: a stretch that started before the schedule blocks new
+            # starts until MG days after it began. (The earliest prior night
+            # known is treated as a start - the conservative reading.)
+            pv <- private$prior_vec(STAFF[pi])
+            pn <- sort(as.Date(names(pv)[pv == "Night"]))
+            if (length(pn)) {
+              p_starts <- pn[!((pn - 1L) %in% pn)]
+              last <- max(p_starts)
+              blocked <- which(dates_vec < last + MG)
+              # A run continuing from pre-day-1 is the same stretch, already
+              # ss = 0 on day 1; only NEW starts are blocked.
+              if (length(blocked)) ub[ssidx(pi, blocked)] <- 0
+            }
           }
         }
       }
