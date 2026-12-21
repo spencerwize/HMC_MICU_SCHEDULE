@@ -1113,8 +1113,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # preference, not just an aesthetic.
       nNS3  <- if (nD >= 3L) nP * (nD - 2L) else 0L
       nNS4  <- if (aesthetic_on && nD >= 4L) nP * (nD - 3L) else 0L
-      nWS3  <- if (aesthetic_on && nD >= 3L) nP * (nD - 2L) else 0L
-      nWS4  <- if (aesthetic_on && nD >= 4L) nP * (nD - 3L) else 0L
+      # w3/w4 (3- and 4-day run shaping) are live in every stage too.
+      nWS3  <- if (nD >= 3L) nP * (nD - 2L) else 0L
+      nWS4  <- if (nD >= 4L) nP * (nD - 3L) else 0L
 
       ns3off <- nX + nF + nW
       n3idx  <- function(p, d) ns3off + (p - 1L) * (nD - 2L) + d
@@ -1314,8 +1315,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       #   Nights:    3=+3.0, 2=0, 4=-5.0 (4-night run infeasible via C9; dead weight)
       if (nNS3 > 0L) obj[(ns3off + 1L):(ns3off + nNS3)] <- NIGHT3_BONUS
       if (nNS4 > 0L) obj[(ns4off + 1L):(ns4off + nNS4)] <- -5.0
-      if (nWS3 > 0L) obj[(ws3off + 1L):(ws3off + nWS3)] <- +3.0
-      if (nWS4 > 0L) obj[(ws4off + 1L):(ws4off + nWS4)] <- +1.0
+      # 3-run = 4-run: a 4-run holds two 3-windows and one 4-window.
+      if (nWS3 > 0L) obj[(ws3off + 1L):(ws3off + nWS3)] <- RUN3_BONUS
+      if (nWS4 > 0L) obj[(ws4off + 1L):(ws4off + nWS4)] <- -RUN3_BONUS
       # Isolated single (solo) shifts: greatly penalised, but allowed (not banned).
       if (nISO > 0L) obj[(isoff + 1L):(isoff + nISO)]   <- -ISLAND_PEN
       # Soft-minimum penalties: penalise each unit a person falls below the
@@ -2411,7 +2413,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # Run-length aesthetic score: decompose a person's consecutive worked-day
       # runs and score each run (mirrors the former ILP aesthetic objective):
       #   length 1 (solo) = -10 ; 2 = +3 ; 3 = +8 ; 4 = +5  (runs >4 barred by C10)
-      run_pts   <- c(-ISLAND_SWAP_PTS, 3, 8, 5)
+      run_pts   <- c(-ISLAND_SWAP_PTS, 0, RUN3_BONUS, RUN3_BONUS)   # 3 = 4
       run_score <- function(vec) {
         if (length(vec) == 0L) return(0)
         ints <- sort(as.integer(as.Date(names(vec)))); n <- length(ints)
@@ -2474,9 +2476,16 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
         pv <- private$prior_vec(P); pv <- pv[!(names(pv) %in% names(vec))]
         c(vec, pv)
       }
+      # 3 nights in a row is ideal: each 3-night stretch scores NIGHT3_BONUS.
+      night3_score <- function(vec) {
+        nts <- sort(as.integer(as.Date(names(vec)[vec %in% NIGHT_SLOTS])))
+        if (length(nts) < 3L) return(0)
+        lens <- diff(c(0L, which(diff(nts) != 1L), length(nts)))
+        NIGHT3_BONUS * sum(lens == 3L)
+      }
       total_score <- function(P, vec) {
         full <- with_prior(P, vec)
-        run_score(full) + green_score(P, vec) + gap_score(full)
+        run_score(full) + green_score(P, vec) + gap_score(full) + night3_score(full)
       }
 
       # ── Days this pass may not move a shift ONTO ─────────────────────────────
