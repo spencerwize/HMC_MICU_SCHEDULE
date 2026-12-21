@@ -263,6 +263,16 @@ validate_schedule <- function(sched_obj, time_off, targets, partial = FALSE) {
     }, logical(1L))
     start_dates <- nights[stretch_starts]
     start_pps   <- vapply(start_dates, function(d) get_pp(as_date(d)), character(1L))
+    # C11e (never relaxed): one night stretch per pay period.
+    # A run continuing from the previous schedule's last night is not a new start.
+    ps_n <- sched_obj$prior_schedule[[person]]
+    ps_n <- if (is.null(ps_n) || !nrow(ps_n)) as.Date(character(0))
+            else as_date(ps_n$date[tolower(ps_n$type) == "night"])
+    cont <- vapply(start_dates, function(d) (as_date(d) - 1L) %in% ps_n, logical(1L))
+    per_pp <- table(start_pps[!is.na(start_pps) & !cont])
+    for (ppn in names(per_pp)[per_pp > MAX_NIGHT_STRETCHES_PER_PP])
+      errors <- c(errors, sprintf("%s: %d night stretches start in %s (max %d)",
+                                  person, per_pp[[ppn]], ppn, MAX_NIGHT_STRETCHES_PER_PP))
     for (k in seq_len(nrow(PAY_PERIODS) - 1L)) {
       pp_k  <- PAY_PERIODS$name[k]
       pp_k1 <- PAY_PERIODS$name[k + 1L]

@@ -218,6 +218,11 @@ FC3_DAY2_FILL_WEIGHT   <- 1.5   # optional second FC3 day, priced like Roaming
 # Soft: each extra stretch start inside any NIGHT_GAP_WINDOW-day window costs
 # NIGHT_GAP_PEN, so stretches are spread out as far as the schedule allows.
 C11B_MAX_STARTS  <- 2L
+# HARD, never relaxed: at most this many night stretches may START per person
+# per pay period (a stretch running into the next pay period counts once, for
+# the pay period it started in). Costs FC3 night coverage in pay periods with
+# a 4-person FC3 team: 4 x 3 nights = 12 of 14 nights at most.
+MAX_NIGHT_STRETCHES_PER_PP <- 1L
 # Soft spacing between one person's night stretches (by start date), counting
 # stretches from the previous schedule. Not a hard rule: a stretch starting
 # within NIGHT_CLOSE_WINDOW days of the last one ("2 nights, 4 days off, 2

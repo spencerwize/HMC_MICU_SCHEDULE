@@ -698,6 +698,7 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           if (length(cnt) >= 2L &&
               any(cnt[-1L] + cnt[-length(cnt)] > C11B_MAX_STARTS)) return(FALSE)
           if (length(cnt) == 1L && cnt[1L] > C11B_MAX_STARTS) return(FALSE)
+          if (any(cnt > MAX_NIGHT_STRETCHES_PER_PP)) return(FALSE)
         }
       }
       TRUE
@@ -1807,6 +1808,15 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
             cols    <- ssidx(pi, c(dk_idx, dk1_idx))
             add_con(cols, rep(1L, length(cols)), "<=", C11B_MAX_STARTS)
           }
+        }
+      }
+      # ── C11e: at most MAX_NIGHT_STRETCHES_PER_PP stretch starts per PP ─────
+      # Hard and never relaxed (not tied to add_c11b).
+      for (pi in seq_len(nP)) {
+        for (k in seq_len(nrow(PAY_PERIODS))) {
+          dk <- which(dates_vec >= PAY_PERIODS$start[k] & dates_vec <= PAY_PERIODS$end[k])
+          if (length(dk) > MAX_NIGHT_STRETCHES_PER_PP)
+            add_con(ssidx(pi, dk), rep(1, length(dk)), "<=", MAX_NIGHT_STRETCHES_PER_PP)
         }
       }
       # Soft spacing: excess stretch starts per window, and the hand-off from
