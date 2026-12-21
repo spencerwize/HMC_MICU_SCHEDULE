@@ -319,7 +319,8 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
     # signal failure with a plain error instead of the diagnostics report.
     run = function(two_stage = TRUE, greedy_stage2 = TRUE,
                    phase = 2L, pinned = NULL, pin_mode = "hard",
-                   time_limit = NULL, max_tier = NULL) {
+                   time_limit = NULL, max_tier = NULL,
+                   start_tier = 1L, pin_bonus = NULL) {
       if (!requireNamespace("highs", quietly = TRUE))
         stop("highs package is not installed. Run: install.packages('highs')")
 
@@ -340,26 +341,47 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       # small and solves fast), then seed every tier's full solve with it. The
       # full model cold-started was measured to stall at its first feasible
       # point on the two-team sheet.
+      t_start <- min(max(1L, start_tier), nT)
       ws <- NULL
       resume <- self$resume_x[[as.character(phase)]]
       if (!is.null(resume)) {
-        message("  Starting from the saved checkpoint (skipping the warm start).")
-        ws <- resume
-      } else if (isTRUE(WARM_START)) {
+        # A saved schedule is a valid start only if it breaks no rule of the
+        # model as it is NOW (HiGHS silently drops an invalid start). Check by
+        # solving with every assignment fixed - an LP, so it takes seconds.
+        message("  Checking the starting schedule against the current rules...")
+        chk <- tryCatch(do.call(private$build_and_solve,
+                 c(private$build_args(tiers[[t_start]]),
+                   list(phase = phase, pinned = pinned, pin_mode = pin_mode,
+                        pin_bonus = pin_bonus, stage = 1L, freeze_x = resume,
+                        time_limit_override = 120))),
+                 error = function(e) NULL)
+        if (!is.null(chk)) {
+          message("  It is valid: starting from it exactly.")
+          ws <- resume
+        } else {
+          message("  It breaks at least one current rule, so it cannot be the exact ",
+                  "start. Rebuilding the closest valid copy pay period by pay period.")
+        }
+      }
+      if (is.null(ws) && isTRUE(WARM_START)) {
         tl <- if (is.null(time_limit)) SOLVER_TIME_LIMIT else time_limit
         ws <- private$warm_start(
-          private$build_args(tiers[[1L]]),
-          list(phase = phase, pinned = pinned, pin_mode = pin_mode),
+          private$build_args(tiers[[t_start]]),
+          list(phase = phase, pinned = pinned, pin_mode = pin_mode,
+               # Rebuilding a rejected start: hold on to its shifts hard.
+               pin_bonus = if (is.null(resume)) pin_bonus
+                           else max(20, if (is.null(pin_bonus)) PIN_KEEP_BONUS else pin_bonus)),
           step_limit = max(20, min(120, tl / 15)))
       }
 
-      for (ti in seq_len(nT)) {
+      for (ti in seq(min(max(1L, start_tier), nT), nT)) {
         t <- tiers[[ti]]
         args <- private$build_args(t)
         message(sprintf("  [Tier %d/%d] %s  (nights %d–%d per person)", ti, nT, t$label,
                         args$night_min_hard, args$night_max_hard))
         phase_args <- list(phase = phase, pinned = pinned, pin_mode = pin_mode,
-                           time_limit_override = time_limit, mip_start = ws)
+                           time_limit_override = time_limit, mip_start = ws,
+                           pin_bonus = pin_bonus)
 
         # Stage 1 (fairness) — or the full legacy model when two_stage = FALSE.
         tag <- list(phase = phase,
@@ -965,7 +987,9 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
       mip_start        = NULL,
       # checkpoint_tag: list(phase, tier_used) - save a checkpoint whenever
       #            this solve improves (NULL = no checkpoints).
-      checkpoint_tag   = NULL
+      checkpoint_tag   = NULL,
+      # pin_bonus: reward per kept soft pin (NULL = PIN_KEEP_BONUS).
+      pin_bonus        = NULL
     ) {
 
       dates_vec <- as.Date(self$dates, origin = "1970-01-01")
@@ -2104,13 +2128,13 @@ SchedulerLP <- R6::R6Class("SchedulerLP",
           idx <- xidx(pi_[1L], di_[1L], si_)
           if (identical(pin_mode, "soft")) {
             # Preference, not a constraint: reward keeping this exact assignment.
-            obj[idx] <- obj[idx] + PIN_KEEP_BONUS
+            obj[idx] <- obj[idx] + (if (is.null(pin_bonus)) PIN_KEEP_BONUS else pin_bonus)
           } else {
             lb[idx] <- 1; ub[idx] <- 1
           }
           n_pin <- n_pin + 1L
         }
-        message(sprintf("    %s %d assignment(s) from the green-only phase.",
+        message(sprintf("    %s %d assignment(s) from the starting schedule.",
                         if (identical(pin_mode, "soft")) "Preferring" else "Pinned", n_pin))
       }
 

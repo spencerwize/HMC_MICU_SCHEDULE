@@ -24,7 +24,7 @@ r_files <- c(
   "R/roles.R",
   "R/parse_time_off.R",
   "R/targets.R",
-  "R/prior_schedule.R",
+  "R/prior_schedule.R", "R/improve.R",
   "R/scheduler_lp.R",
   "R/validate.R",
   "R/excel_output.R"
